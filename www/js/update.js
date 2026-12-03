@@ -17,6 +17,7 @@
  * ============================================================ */
 (function (YB) {
   'use strict';
+  if(YB.require)YB.require("update",["util","net"]);
 
   /* 改仓库名只需改这一行 */
   var REPO = 'Hongred04/yeren-tide';
@@ -38,6 +39,11 @@
   var RAW = 'https://raw.githubusercontent.com/' + REPO + '/main/';
 
   var SOURCES = [
+    /* Gitee 的 raw 有两个硬限制：.js 以 text/plain 下发且带 nosniff，
+       <script> 会被浏览器直接拒绝；但它不拦 XHR（WebView 已开
+       setAllowUniversalAccessFromFileURLs）。所以这条源取 update.json。 */
+    { id: 'gitee', base: 'https://gitee.com/xbcla/the-wildmans-strategy/raw/main/',
+      meta: 'dist/update.json', pack: 'dist/yeren-quant.apk', json: true },
     { id: 'release', base: GH_LATEST, meta: 'update.js', pack: 'yeren-quant.apk' },
     { id: 'fastly', base: 'https://fastly.jsdelivr.net/gh/' + REPO + '@main/', meta: 'dist/update.js', packCdn: true },
     { id: 'gcore', base: 'https://gcore.jsdelivr.net/gh/' + REPO + '@main/', meta: 'dist/update.js', packCdn: true },
@@ -47,10 +53,64 @@
     { id: 'raw', base: RAW, meta: 'dist/update.js', pack: 'dist/yeren-quant.apk' }
   ];
 
-  var META_PATH = 'dist/update.js';
+  /* ---------------- 自定义更新通道 ----------------
+   * GitHub 在国内时通时不通，内置的七个源又都指向 GitHub。
+   * 允许用户填一个任意 HTTPS 静态目录（对象存储 / Gitee raw / 自建 Nginx），
+   * 目录下放 tools/make_dist.py --selfhost 生成的三个文件即可。
+   * 换渠道不用重新打包：地址存在本机，改完点一次「检查更新」就生效。
+   */
+  var BASE_KEY = 'updateBase';
+
+  /** 只接受 https 目录地址；补结尾斜杠。非法输入返回空串（= 用内置源） */
+  function normBase(raw) {
+    var v = String(raw == null ? '' : raw).trim();
+    if (!v) return '';
+    if (!/^https:\/\/[^\s]+$/i.test(v)) return '';
+    if (!/\/$/.test(v)) v += '/';
+    return v;
+  }
+
+  function savedBase() {
+    try { return normBase(YB.util.store.get(BASE_KEY, '')); } catch (e) { return ''; }
+  }
+
+  /* 自建目录可能是对象存储（.js 正常 MIME，script 可取），也可能是 Gitee
+     这类 text/plain 的 raw（只能 XHR）。两条都挂上，哪条通用哪条。 */
+  function customSources(base) {
+    return [
+      { id: 'custom-js', base: base, meta: 'update.js', pack: 'yeren-quant.apk' },
+      { id: 'custom-json', base: base, meta: 'update.json', pack: 'yeren-quant.apk', json: true }
+    ];
+  }
+
   var APK_PATH = 'dist/yeren-quant.apk';
   var PAGE_URL = 'https://github.com/' + REPO + '/releases/latest';
 
+
+  /* 自定义通道排第一：用户既然填了，就是他当下最信的源 */
+  /* 就地插入，保证 YB.update.sources 的引用始终有效 */
+  function prependCustom(base) {
+    var arr = customSources(base);
+    for (var i = arr.length - 1; i >= 0; i--) SOURCES.unshift(arr[i]);
+  }
+
+  if (savedBase()) {
+    prependCustom(savedBase());
+  }
+
+  /**
+   * 改完地址后重建源列表（就地改，保持 YB.update.sources 的引用有效）。
+   * 同时清掉 6 小时清单缓存，否则刚切通道还按旧缓存判「已是最新」。
+   */
+  function reloadSources() {
+    var b = savedBase();
+    for (var i = SOURCES.length - 1; i >= 0; i--) {
+      if (/^custom/.test(SOURCES[i].id)) SOURCES.splice(i, 1);
+    }
+    if (b) prependCustom(b);
+    try { YB.util.store.del(CACHE_KEY); } catch (e) {}
+    return b;
+  }
 
   var CACHE_KEY = 'updateMeta';
   var CACHE_TTL = 6 * 3600 * 1000;
@@ -61,7 +121,7 @@
    * 版本以 AndroidManifest 为唯一真源，运行时从原生读。
    * 网页预览没有 Bridge，用下面这个兜底值（build 脚本会同步）。
    */
-  var FALLBACK = { code: 18, name: '1.1.7' };
+  var FALLBACK = { code: 67, name: '1.2.48' };
 
   function current() {
     try {
@@ -83,27 +143,35 @@
 
   /* ---------------- 取清单 ---------------- */
 
-  function injectOne(url, timeout) {
+  /** XHR 取 JSON 清单：Gitee 这类 text/plain + nosniff 的宿主只能用这条 */
+  function jsonOne(url, timeout) {
     return new Promise(function (resolve, reject) {
-      var s = document.createElement('script');
+      var x = new XMLHttpRequest();
       var done = false;
-      var t = null;
-
-      function finish(ok, err) {
+      function fin(ok, v) {
         if (done) return;
         done = true;
-        if (t) clearTimeout(t);
-        try { s.parentNode && s.parentNode.removeChild(s); } catch (e) {}
-        if (ok) resolve(); else reject(err || new Error('load failed'));
+        if (ok) resolve(v); else reject(v instanceof Error ? v : new Error(String(v)));
       }
-
-      s.async = true;
-      s.src = url;
-      s.onload = function () { finish(true); };
-      s.onerror = function () { finish(false, new Error('network')); };
-      t = setTimeout(function () { finish(false, new Error('timeout')); }, timeout || 7000);
-      document.head.appendChild(s);
+      try {
+        x.open('GET', url, true);
+        x.timeout = timeout || 7000;
+        x.onload = function () {
+          if (x.status < 200 || x.status >= 300) return fin(false, new Error('http ' + x.status));
+          var d = null;
+          try { d = JSON.parse(x.responseText); } catch (e) { return fin(false, new Error('bad json')); }
+          if (!d || !d.versionCode) return fin(false, new Error('empty'));
+          fin(true, d);
+        };
+        x.onerror = function () { fin(false, new Error('network')); };
+        x.ontimeout = function () { fin(false, new Error('timeout')); };
+        x.send();
+      } catch (e) { fin(false, e); }
     });
+  }
+
+  function injectOne(url, timeout) {
+    return YB.net.manifest(url,timeout);
   }
 
   /**
@@ -135,8 +203,9 @@
       }
 
       SOURCES.forEach(function (src) {
-        injectOne(src.base + src.meta + stamp, 7000).then(function () {
-          var d = window.YB_UPDATE;
+        var load = src.json ? jsonOne : injectOne;
+        load(src.base + src.meta + stamp, 7000).then(function (got) {
+          var d = got;
           if (!d || !d.versionCode) {
             errs.push(src.id + ':empty');
           } else if (!best || d.versionCode > best.versionCode) {
@@ -284,7 +353,7 @@
       state.installError = '';
       try {
         window.AndroidBridge.installUpdate(
-          JSON.stringify(urls), meta.versionCode, meta.sha256 || '');
+          JSON.stringify(urls), meta.versionCode, meta.sha256 || '', window.__ybBridgeToken || '');
         return { ok: true, mode: 'native' };
       } catch (e) {
         state.downloading = false;
@@ -310,13 +379,45 @@
   function onInstalled(msg) {
     state.downloading = false;
     state.stage = msg || '已交给系统安装';
+    /* 2026-11-28:完成/失败在任意页面都弹 toast——旧逻辑只在更新页可见,
+       用户从弹窗点更新后停在别的页面,下载结果毫无感知(「弹窗没用」的根因之一) */
+    try { if (YB.ui && YB.ui.toast) YB.ui.toast(state.stage); } catch (e) {}
     if (YB.app && YB.app.refreshUpdateView) YB.app.refreshUpdateView();
   }
 
   function onInstallFail(msg) {
     state.downloading = false;
     state.installError = msg || '下载失败';
+    try { if (YB.ui && YB.ui.toast) YB.ui.toast('更新下载失败：' + state.installError); } catch (e) {}
     if (YB.app && YB.app.refreshUpdateView) YB.app.refreshUpdateView();
+  }
+
+  /* ---------------- 启动提醒的判定 ----------------
+   * 只在这些条件同时成立时弹窗：
+   *   · 上游版本号 > 当前版本
+   *   · 用户没有「跳过此版本」（updateSkip >= 该版本就不再问）
+   *   · 24 小时内没提醒过（updateNoticeAt）
+   * 拆成纯函数是为了能测：弹窗本身在 app.js，判定逻辑不该跟着 DOM 走。
+   */
+  function shouldNotify(meta) {
+    if (!meta || !meta.versionCode) return false;
+    var cur = current();
+    if (meta.versionCode <= (cur.code || 0)) return false;
+    try {
+      var skip = YB.util.store.get('updateSkip', 0);
+      if (skip && meta.versionCode <= skip) return false;
+      var at = YB.util.store.get('updateNoticeAt', 0);
+      if (Date.now() - at < 24 * 3600 * 1000) return false;
+    } catch (e) { /* 存储不可用就按未提醒处理 */ }
+    return true;
+  }
+
+  function markNotified() {
+    try { YB.util.store.set('updateNoticeAt', Date.now()); } catch (e) {}
+  }
+
+  function skipVersion(code) {
+    try { YB.util.store.set('updateSkip', code | 0); } catch (e) {}
   }
 
   function pageUrl() { return PAGE_URL; }
@@ -328,9 +429,14 @@
     install: install,
     apkUrls: apkUrls,
     sources: SOURCES,
+    base: savedBase,
+    reloadSources: reloadSources,
     state: state,
     hasNative: hasNative,
     pageUrl: pageUrl,
+    shouldNotify: shouldNotify,
+    markNotified: markNotified,
+    skip: skipVersion,
     /* 原生调用的入口，下划线表示内部使用 */
     __progress: onProgress,
     __installed: onInstalled,

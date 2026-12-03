@@ -19,6 +19,10 @@
 # ============================================================
 set -euo pipefail
 
+# 同 package_apk.sh：Python 子进程统一 UTF-8，避免 GBK 控制台下中文打印失败
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
@@ -138,6 +142,26 @@ PY
   rm -f "$NOTES_FILE"
 else
   echo "  · 未安装 gh，跳过 Release（可手动上传 dist/yeren-quant.apk）"
+fi
+
+# ---------- 6. Gitee 渠道巡检 ----------
+# Gitee 是国内第一优先渠道（清单与 APK 下载均排首位）。它不在本脚本自动推送
+# 范围里（需要 Gitee 凭据），曾经自 1.2.4 起就没人同步——线上清单停在旧版本，
+# 所有比它新的设备的更新弹窗集体失灵（「弹窗没用」的根因）。发布后必须巡检。
+echo "▸ Gitee 渠道巡检"
+GITEE_RAW="https://gitee.com/xbcla/the-wildmans-strategy/raw/main/dist/update.json"
+GITEE_VER=$(curl -sL -m 15 "$GITEE_RAW" 2>/dev/null | grep -o '"versionCode":[0-9]*' | grep -o '[0-9]*' | head -1)
+LOCAL_CODE=$(grep -o 'versionCode="[0-9]*"' android/AndroidManifest.xml | grep -o '[0-9]*' | head -1)
+if [ -z "$GITEE_VER" ]; then
+  echo "  ⚠ 读不到 Gitee 清单（网络或仓库问题），请手动核对："
+  echo "    $GITEE_RAW"
+elif [ "$GITEE_VER" != "$LOCAL_CODE" ]; then
+  echo "  ⚠⚠ Gitee 渠道落后：线上 versionCode=$GITEE_VER，本次发布=$LOCAL_CODE"
+  echo "    不同步的话，Gitee 通道与更新弹窗对新版本集体失效。二选一："
+  echo "    a) Gitee 仓库若是 GitHub 镜像：去仓库页点「强制同步」，再核对本步"
+  echo "    b) 手动覆盖两个文件并提交：dist/update.json 与 dist/yeren-quant.apk"
+else
+  echo "  ✓ Gitee 渠道已是最新（versionCode=$GITEE_VER）"
 fi
 
 echo ""

@@ -1,0 +1,588 @@
+{
+  "klines-all.json": {
+    "codes": 1533,
+    "rows": 652544,
+    "invalid": 0,
+    "badCodes": [],
+    "sha256": "f0f4ec2fc8baad8753ae68406d00532fc3f0357cf51d5b17b400ce0fe1448e7c"
+  },
+  "klines-hfq.json": {
+    "codes": 632,
+    "rows": 550716,
+    "invalid": 71600,
+    "badCodes": [
+      {
+        "code": "300014",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300015",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300059",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300124",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300274",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300308",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300394",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300418",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300476",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300502",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300750",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300760",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "300812",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "301132",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "301313",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600028",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600030",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "600036",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600048",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600089",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600104",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600111",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600150",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600276",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600327",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "600360",
+        "invalid": 620,
+        "rows": 640
+      },
+      {
+        "code": "600371",
+        "invalid": 638,
+        "rows": 640
+      },
+      {
+        "code": "600406",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600438",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600467",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600519",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600585",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600690",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600760",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600809",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600886",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600893",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600900",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "600941",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601012",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601088",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601127",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601318",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601633",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601668",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601688",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601728",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601899",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601919",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601985",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "601988",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "603004",
+        "invalid": 638,
+        "rows": 640
+      },
+      {
+        "code": "603259",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "603288",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "603324",
+        "invalid": 638,
+        "rows": 640
+      },
+      {
+        "code": "603386",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "603466",
+        "invalid": 637,
+        "rows": 640
+      },
+      {
+        "code": "603501",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "603799",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "603948",
+        "invalid": 637,
+        "rows": 640
+      },
+      {
+        "code": "603960",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "603986",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "603993",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "605018",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "605058",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "605577",
+        "invalid": 638,
+        "rows": 640
+      },
+      {
+        "code": "688012",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "688041",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "688111",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "688169",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "688599",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "688981",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002771",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "000530",
+        "invalid": 637,
+        "rows": 640
+      },
+      {
+        "code": "002579",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "002086",
+        "invalid": 636,
+        "rows": 640
+      },
+      {
+        "code": "002741",
+        "invalid": 634,
+        "rows": 640
+      },
+      {
+        "code": "000823",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "002749",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000607",
+        "invalid": 637,
+        "rows": 640
+      },
+      {
+        "code": "002548",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002642",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000593",
+        "invalid": 636,
+        "rows": 640
+      },
+      {
+        "code": "002199",
+        "invalid": 625,
+        "rows": 640
+      },
+      {
+        "code": "000002",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000001",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000063",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000100",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000333",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000338",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000568",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000596",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000651",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000725",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "000768",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "000858",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000876",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "000977",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "002142",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002050",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002179",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002230",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002241",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "002304",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002352",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002371",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002415",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002460",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002463",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002475",
+        "invalid": 639,
+        "rows": 640
+      },
+      {
+        "code": "002594",
+        "invalid": 640,
+        "rows": 640
+      },
+      {
+        "code": "002714",
+        "invalid": 640,
+        "rows": 640
+      }
+    ],
+    "sha256": "9b8a97403f1387babd1f3b9b7212a33e8b77a3cf52afdad86acda39a00a6b3f9"
+  },
+  "qlib": {
+    "codes": 1509,
+    "invalidOHLC": 0,
+    "errors": [],
+    "calendarStart": "2000-01-04",
+    "calendarEnd": "2026-11-27",
+    "researchStart": "2023-01-03",
+    "adjustment": "OHLC*(adjclose/close); rawClose=close/factor; volume unscaled",
+    "selection": "Frozen current klines-all universe; active-stock and survivorship bias remains",
+    "universeSha256": "d881ab67de2daa7160c175cededd45fc3759c74ff93396444d02ad978493f5f9"
+  }
+}

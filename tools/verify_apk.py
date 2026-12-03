@@ -14,6 +14,15 @@ import os
 import hashlib
 import zipfile
 
+# Windows 双击环境下 stdout 是 cp936（GBK）时，打印 ✓ / 中文会抛 UnicodeEncodeError，
+# 把一次成功的打包误判成失败（2026-12-02 晚连犯两次）。强制 UTF-8 + 不可编码字符替换。
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
 # 必须能在 dex 里找到的字符串，用来确认 Java 层真的重新编译过
 EXPECTED_DEX_STRINGS = [b'showBootError', b'showFatal', b'onReceivedError']
 

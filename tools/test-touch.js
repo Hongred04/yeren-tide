@@ -8,18 +8,20 @@
 const path = require('path');
 
 global.window = { devicePixelRatio: 1, addEventListener: () => {}, removeEventListener: () => {} };
-global.document = { documentElement: { getAttribute: () => 'dark' } };
+global.document = { documentElement: { getAttribute: () => 'dark' },createElement:()=>({getContext:()=>({drawImage(){}})}) };
 global.getComputedStyle = () => ({ getPropertyValue: () => '' });
 
-require(path.join('G:/数据文件/work/2026-11-19-09-46-28/www/js', 'util.js'));
-require(path.join('G:/数据文件/work/2026-11-19-09-46-28/www/js', 'kline.js'));
+const web = path.resolve(__dirname, '..', 'www', 'js');
+require(path.join(web, 'util.js'));
+require(path.join(web, 'kline.js'));
 const K = global.window.YB.kline;
 
 const noop = () => {};
+let barPaints=0,imagePaints=0;
 function makeCtx() {
   return {
     setTransform: noop, clearRect: noop, beginPath: noop, moveTo: noop, lineTo: noop,
-    stroke: noop, fill: noop, fillRect: noop, strokeRect: noop, fillText: noop,
+    stroke: noop, fill: noop, fillRect: noop, strokeRect(){barPaints++;},fillText: noop,drawImage(){imagePaints++;},
     measureText: (t) => ({ width: String(t).length * 6 }),
     setLineDash: noop, save: noop, restore: noop,
     arcTo: noop, quadraticCurveTo: noop, arc: noop, closePath: noop,
@@ -33,7 +35,9 @@ const handlers = {};
 const canvas = {
   clientWidth: 360, clientHeight: 420, width: 0, height: 0,
   getContext: () => makeCtx(),
+  getBoundingClientRect: () => ({ left: 12, top: 0, width: 360, height: 420 }),
   addEventListener: (name, fn) => { handlers[name] = fn; },
+  removeEventListener:()=>{},
   style: {}
 };
 
@@ -116,6 +120,25 @@ console.log('触摸手势分流\n');
   h2.touchstart(touch(200, 200));
   h2.touchend(touch(200, 201));
   ok('轻点图表显示该根 K 线的十字光标', got != null && got >= 0, got);
+}
+
+{
+  K.draw(canvas,bars,{visible:30});const paints=barPaints;
+  K.draw(canvas,bars,{visible:30,cross:110});K.draw(canvas,bars,{visible:30,cross:111});
+  ok('十字光标移动复用底图而不重画全部蜡烛',barPaints===paints&&imagePaints>=2);
+  const short=bars.slice(-2);K.draw(canvas,short,{visible:30});
+  ok('两根数据不会得到负起始下标',K.layout().from===0&&K.layout().visible===2);
+  K.draw(canvas,Array.from({length:3000},(_,i)=>bars[i%bars.length]),{});
+  ok('默认最多绘制240根可见K线',K.layout().visible===240);
+  K.draw(canvas,bars,{visible:30});const tailPaint=barPaints;bars[bars.length-1].close+=.1;
+  K.draw(canvas,bars,{visible:30,cross:111});ok('尾部行情更新使底图缓存失效',barPaints>tailPaint);
+  let scheduled=[],cancelled=0;
+  global.requestAnimationFrame=fn=>{scheduled.push(fn);return scheduled.length;};global.cancelAnimationFrame=()=>cancelled++;
+  const h={},c=Object.assign({},canvas,{addEventListener:(n,f)=>h[n]=f});K.draw(c,bars,{visible:30});const detach=K.attach(c,bars,null,{visible:30});
+  h.mousedown({clientX:200});h.mousemove({clientX:210});h.mousemove({clientX:220});
+  ok('一帧内连续拖动只调度一次绘制',scheduled.length===1);detach();
+  ok('解绑清理待绘制帧',cancelled===1);
+  delete global.requestAnimationFrame;delete global.cancelAnimationFrame;
 }
 
 console.log('\n通过 ' + pass + ' / 失败 ' + fail);

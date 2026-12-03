@@ -7,6 +7,10 @@
 *.java  text eol=lf
 *.md    text eol=lf
 
+# Windows 批处理必须 CRLF：LF 会导致括号块解析错乱、中文乱码（2026-12-01 踩过）
+*.cmd   text eol=crlf
+*.bat   text eol=crlf
+
 # 二进制文件不要做换行转换
 *.png   binary
 *.apk   binary
