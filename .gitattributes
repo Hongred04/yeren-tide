@@ -7,6 +7,11 @@
 *.java  text eol=lf
 *.md    text eol=lf
 
+# Windows 批处理必须 CRLF：LF 会导致括号块解析错乱、中文乱码（2026-12-01 踩过）。
+# 用 -text 原样入库（而非 eol=crlf），否则网页下载 ZIP 不转换换行，拿到的仍是 LF 版。
+*.cmd   -text
+*.bat   -text
+
 # 二进制文件不要做换行转换
 *.png   binary
 *.apk   binary

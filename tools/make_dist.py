@@ -78,8 +78,21 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def selfhost_dir_of(argv):
+    """--selfhost DIR：额外产出一份「可原样上传」的目录（对象存储 / Gitee / Nginx）"""
+    for i, a in enumerate(argv):
+        if a == '--selfhost':
+            if i + 1 >= len(argv):
+                sys.exit('--selfhost 后面要跟目录')
+            return argv[i + 1]
+        if a.startswith('--selfhost='):
+            return a.split('=', 1)[1]
+    return None
+
+
 def main():
     code, name = read_version()
+    selfhost = selfhost_dir_of(sys.argv[1:])
 
     src = BUILD_APK
     if len(sys.argv) > 1 and not sys.argv[1].startswith('-'):
@@ -139,6 +152,21 @@ def main():
                      "var FALLBACK = { code: %d, name: '%s' };" % (code, name), s)
         if new != s:
             io.open(uj, 'w', encoding='utf-8', newline='\n').write(new)
+
+    # ---- 自建通道：三个文件平铺在一个目录，客户端 base 只拼文件名 ----
+    if selfhost:
+        if not os.path.isdir(selfhost):
+            os.makedirs(selfhost)
+        self_meta = dict(meta)
+        self_meta['apk'] = APK_NAME           # 目录内是平铺的，不带 dist/ 前缀
+        self_meta.pop('apkCdn', None)
+        shutil.copyfile(dst, os.path.join(selfhost, APK_NAME))
+        with io.open(os.path.join(selfhost, 'update.json'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(json.dumps(self_meta, ensure_ascii=False, indent=2) + '\n')
+        with io.open(os.path.join(selfhost, 'update.js'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write('/* 由 tools/make_dist.py 生成，请勿手改 */\n')
+            f.write('window.YB_UPDATE = ' + json.dumps(self_meta, ensure_ascii=False, indent=2) + ';\n')
+        print('  自建通道  %s（上传后把目录地址填进「设置 → 高级 → 更新通道」）' % selfhost)
 
     print('✓ dist/ 已生成')
     print('  版本      v%s (%d)' % (name, code))

@@ -3,7 +3,7 @@
  *
  * 用途：在没有真机、浏览器截图工具不可用时，仍能核对页面结构与样式。
  * 运行：node tools/preview-kline.js 002242
- * 产物：build/preview-kline-<code>.html（直接用浏览器打开）
+ * 产物：build/preview/preview-kline-<code>.html（直接用浏览器打开）
  */
 const fs = require('fs');
 const path = require('path');
@@ -26,7 +26,18 @@ global.document = {
 global.CustomEvent = class { constructor(n, o) { this.type = n; this.detail = o && o.detail; } };
 global.navigator = { userAgent: 'node' };
 global.getComputedStyle = () => ({ getPropertyValue: () => '' });
-global.localStorage = null;
+/* 内存版 localStorage：store.batch 依赖真实可写存储，置 null 会让保存被判定失败 */
+const _mem = new Map();
+const _ls = {
+  getItem: (k) => (_mem.has(String(k)) ? _mem.get(String(k)) : null),
+  setItem: (k, v) => { _mem.set(String(k), String(v)); },
+  removeItem: (k) => { _mem.delete(String(k)); },
+  clear: () => _mem.clear(),
+  key: (i) => Array.from(_mem.keys())[i] || null,
+  get length() { return _mem.size; }
+};
+global.localStorage = _ls;
+global.window.localStorage = _ls;
 
 ['util.js', 'net.js', 'sources.js', 'engine.js', 'portfolio.js', 'kline.js', 'ui.js']
   .forEach((f) => require(path.join(WEB, 'js', f)));
@@ -253,7 +264,7 @@ html, body {
 </body>
 </html>`;
 
-const outDir = path.join(ROOT, 'build');
+const outDir = path.join(ROOT, 'build', 'preview');
 if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
 const out = path.join(outDir, 'preview-kline-' + code + (inPool ? '-pool' : '') +
   (reasonOpen ? '-open' : '') + '-' + chartMode + '.html');

@@ -5,12 +5,14 @@ import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Color;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -19,6 +21,11 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.util.Base64;
+import android.widget.Toast;
+
+import java.io.OutputStream;
+import java.security.MessageDigest;
 
 /**
  * 野人量化 · Android 壳
@@ -39,11 +46,40 @@ public class MainActivity extends Activity {
 
     private WebView web;
     private Updater updater;
+    private ValueCallback<Uri[]> fileCallback;
+    private byte[] pendingExport;
+    private String pendingExportId;
+    private boolean exportBusy;
+    private final String bridgeToken = java.util.UUID.randomUUID().toString();
+    /* 系统栏留白（状态栏/小白条），edge-to-edge 模式下注入页面 CSS 变量 */
+    private int safeTop = 0;
+
+    /* ============================================================
+     * 加固（2026-11-24）
+     *
+     * 这套 App 的业务逻辑全在 assets/www，解压 APK 就能读。三道闸：
+     *   ① 前端混淆（tools/obfuscate.js，构建期）—— 读不出可维护的源码
+     *   ② 签名校验（这里）—— 改了 assets 必须重签，证书一变就拒绝启动
+     *   ③ 关掉 WebView 远程调试 —— 防止 adb 挂 chrome://inspect 直接审 DOM
+     * 说明：不做 DEX 加壳。dex 只有 23KB 的壳代码，加固它保护不了 www，
+     * 反而引入兼容性风险（社区方案 dpt-shell 等针对的是业务 dex）。
+     * ============================================================ */
+    private static final String EXPECTED_CERT_SHA256 =
+        "0e0d0d30525219d363b6b237bb05e6c5028764141babc34ad19ae3363abf8d3b";
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // release 包默认就关，这里显式写死，避免以后排查问题时打开 debuggable 忘关
+        WebView.setWebContentsDebuggingEnabled(false);
+
+        if (!signatureOk()) {
+            showTamper();
+            return;
+        }
+
         // 任何初始化异常都转成可读页面，绝不让用户看到闪退
         try {
             setup();
@@ -52,7 +88,65 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 只拦「能确认签名不同」的情况。读不到签名（个别 ROM 权限异常、
+     * 或者常量还没填）就放行——宁可不拦，也不能把正常用户挡在门外。
+     */
+    private boolean signatureOk() {
+        if (EXPECTED_CERT_SHA256 == null || EXPECTED_CERT_SHA256.length() < 32) return true;
+        try {
+            PackageInfo pi = getPackageManager()
+                .getPackageInfo(getPackageName(), PackageManager.GET_SIGNATURES);
+            if (pi == null || pi.signatures == null || pi.signatures.length == 0) return true;
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] d = md.digest(pi.signatures[0].toByteArray());
+            StringBuilder sb = new StringBuilder(d.length * 2);
+            for (byte b : d) sb.append(String.format("%02x", b));
+            return EXPECTED_CERT_SHA256.equalsIgnoreCase(sb.toString());
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /** 二次打包的阻断页：不加载 assets，直接停在这一屏 */
+    private void showTamper() {
+        String html =
+            "<html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            + "<style>body{background:#0b0d10;color:#e9edf2;font-family:sans-serif;"
+            + "padding:96px 26px;line-height:1.8;margin:0}"
+            + "h2{font-size:18px;margin:0 0 16px;font-weight:700}"
+            + "p{color:#98a3b0;font-size:13px;margin:10px 0}</style></head><body>"
+            + "<h2>安装包签名不一致</h2>"
+            + "<p>当前安装包的签名与官方发布包不同，说明它不是从官方渠道下载的，"
+            + "或者被二次打包过。为保护你的持仓数据，应用不会继续启动。</p>"
+            + "<p>请卸载后从官方渠道重新安装。</p>"
+            + "</body></html>";
+        WebView v = new WebView(this);
+        v.setBackgroundColor(Color.parseColor(DEFAULT_BG));
+        setContentView(v);
+        v.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+    }
+
     private void setup() {
+        /* 2026-11-28 120Hz 机型适配(骁龙8 Gen3 等):WebView 默认跟随系统的
+           动态刷新率策略,常驻前台也未必跑满 120Hz。这里在同分辨率的所有
+           支持模式里显式挑最高刷新率的那个(preferredDisplayModeId, API 23+,
+           与 minSdk 一致)。只动刷新率不动分辨率;省电场景系统仍可降档。 */
+        try {
+            android.view.Display disp = getWindowManager().getDefaultDisplay();
+            android.view.Display.Mode cur = disp.getMode();
+            android.view.Display.Mode best = cur;
+            for (android.view.Display.Mode m : disp.getSupportedModes()) {
+                boolean sameRes = m.getPhysicalWidth() == cur.getPhysicalWidth()
+                    && m.getPhysicalHeight() == cur.getPhysicalHeight();
+                if (sameRes && m.getRefreshRate() > best.getRefreshRate()) best = m;
+            }
+            if (best.getRefreshRate() > cur.getRefreshRate() + 0.1f) {
+                getWindow().getAttributes().preferredDisplayModeId = best.getModeId();
+            }
+        } catch (Throwable ignored) {
+        }
+
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -109,13 +203,95 @@ public class MainActivity extends Activity {
                     showFatal(view, "页面资源加载失败", errorCode + " " + description);
                 }
             }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                // 页面重载后 CSS 变量归零，重新推一次留白
+                pushSafeTop();
+                if (HOME_URL.equals(url)) view.evaluateJavascript("window.__ybBridgeToken=" + jsonStr(bridgeToken), null);
+            }
         });
 
-        web.setWebChromeClient(new WebChromeClient());
+        web.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback,
+                    FileChooserParams params) {
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
+                fileCallback = callback;
+                try {
+                    Intent chooser = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    chooser.addCategory(Intent.CATEGORY_OPENABLE);
+                    chooser.setType("application/json");
+                    startActivityForResult(chooser, 7301);
+                    return true;
+                } catch (Exception e) {
+                    fileCallback = null;
+                    callback.onReceiveValue(null);
+                    return true;
+                }
+            }
+        });
 
         setContentView(web);
+        applyEdgeToEdge();
         applyBarColor(DEFAULT_BG);
         web.loadUrl(HOME_URL);
+    }
+
+    /**
+     * 安卓 11+（含安卓 15）：顶部沉浸（内容画到状态栏下，topbar 随留白长高），
+     * 底部由壳层原生避让——WebView 自身 padding 掉小白条/键盘区域，
+     * 留白区显示主题背景色。这样底部 tab 保持紧凑，app 内不再多出一截空白，
+     * 键盘弹出（edge-to-edge 下 adjustResize 失效）也由同一处 insets 补偿。
+     * 安卓 10 及以下维持旧行为（系统管栏，env() 不可靠）。
+     */
+    private void applyEdgeToEdge() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        try {
+            Window w = getWindow();
+            w.setDecorFitsSystemWindows(false);
+            w.setStatusBarColor(Color.TRANSPARENT);
+            w.setNavigationBarColor(Color.TRANSPARENT);
+            w.getDecorView().setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override
+                public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                    android.graphics.Insets sys = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                    // 底部取「系统栏」与「键盘」的较大者：小白条常驻，键盘弹出时让位
+                    // IME未弹出时bottom为0。
+                    int bottom = Math.max(sys.bottom, ime.bottom);
+                    safeTop = sys.top;
+                    if (web != null && web.getPaddingBottom() != bottom) {
+                        web.setPadding(0, 0, 0, bottom);
+                    }
+                    pushSafeTop();
+                    return WindowInsets.CONSUMED;
+                }
+            });
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * 顶部留白推给页面（topbar 长高用）；页面重载后由 onPageFinished 再推一次。
+     * 关键：insets 是物理像素，而 WebView 的 CSS px 是密度无关像素（dp）——
+     * 不除以 density 的话，3x 屏上一个 ~110px 的状态栏会变成 330px 的空白。
+     */
+    private void pushSafeTop() {
+        if (web == null) return;
+        float density = getResources().getDisplayMetrics().density;
+        int topCss = Math.round(safeTop / density);
+        final String js = "window.__ybSafeArea&&window.__ybSafeArea(" + topCss + ",0);";
+        web.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    web.evaluateJavascript(js, null);
+                } catch (Exception ignored) {
+                }
+            }
+        });
     }
 
     /** 初始化阶段抛异常时的兜底显示，避免直接闪退 */
@@ -170,8 +346,77 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == 7301 && fileCallback != null) {
+            fileCallback.onReceiveValue(resultCode == RESULT_OK && data != null && data.getData() != null
+                ? new Uri[]{ data.getData() } : null);
+            fileCallback = null;
+        }
+        if (requestCode == 7302) {
+            final byte[] bytes;
+            final String id;
+            synchronized (this) { bytes = pendingExport; id = pendingExportId; pendingExport = null; pendingExportId = null; }
+            if (bytes == null || id == null) {
+                // 结果晚到或没有待写内容时也必须解除占位，否则之后所有保存都会被拒绝。
+                synchronized (this) { exportBusy = false; }
+                return;
+            }
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                finishExport(id, false, "已取消保存"); return;
+            }
+            final Uri destination = data.getData();
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try (OutputStream output = getContentResolver().openOutputStream(destination, "wt")) {
+                        if (output == null) throw new java.io.IOException("无法打开保存位置");
+                        output.write(bytes); output.flush();
+                    } catch (Exception e) { finishExport(id, false, "保存失败，请重新导出：" + e.getMessage()); return; }
+                    finishExport(id, true, "文件已保存");
+                }
+            }, "yeren-export").start();
+        }
+    }
+
+    private void finishExport(final String id, final boolean ok, final String message) {
+        synchronized (this) { exportBusy = false; }
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (web == null) return;
+                web.evaluateJavascript("window.__ybFileSaved&&window.__ybFileSaved(" + jsonStr(id) + "," + ok + "," + jsonStr(message) + "," + jsonStr(bridgeToken) + ")", null);
+                Toast.makeText(MainActivity.this, message, Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
     /** 前后端约定：JS 侧切主题时把背景色同步给状态栏 */
     public class Bridge {
+        @JavascriptInterface
+        public boolean saveFile(final String name, final String mime, String data, final String id, String token) {
+            if (!bridgeToken.equals(token) || name == null || id == null || data == null ||
+                !name.matches("[a-zA-Z0-9._-]{1,120}") || id.length() > 100 || data.length() > 44739248 ||
+                !("application/zip".equals(mime) || "application/json".equals(mime))) return false;
+            synchronized (MainActivity.this) { if (exportBusy) return false; exportBusy = true; }
+            try {
+                byte[] decoded = Base64.decode(data, Base64.NO_WRAP);
+                if (decoded.length > 32 * 1024 * 1024) throw new IllegalArgumentException("导出超过32MB");
+                synchronized (MainActivity.this) { pendingExport = decoded; pendingExportId = id; }
+            } catch (Exception e) { synchronized (MainActivity.this) { exportBusy = false; pendingExport = null; pendingExportId = null; } return false; }
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Intent target = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                        target.addCategory(Intent.CATEGORY_OPENABLE); target.setType(mime); target.putExtra(Intent.EXTRA_TITLE, name);
+                        startActivityForResult(target, 7302);
+                    } catch (Exception e) {
+                        synchronized (MainActivity.this) { pendingExport = null; pendingExportId = null; }
+                        finishExport(id, false, "无法打开保存位置，请重试");
+                    }
+                }
+            });
+            return true;
+        }
         @JavascriptInterface
         public void setTheme(String bgColor) {
             final String c = bgColor;
@@ -184,13 +429,9 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
-        public void exit() {
-            runOnUiThread(new Runnable() {
-                @Override
-                public void run() {
-                    finish();
-                }
-            });
+        public String safeArea() {
+            float d = getResources().getDisplayMetrics().density;
+            return Math.round(safeTop / d) + ",0";
         }
 
         /* ---------- 版本信息：以 AndroidManifest 为唯一真源 ---------- */
@@ -226,7 +467,8 @@ public class MainActivity extends Activity {
          * @param sha256    期望的内容摘要，空串表示不校验
          */
         @JavascriptInterface
-        public void installUpdate(String urlsJson, int verCode, String sha256) {
+        public void installUpdate(String urlsJson, int verCode, String sha256, String token) {
+            if (!bridgeToken.equals(token)) return;
             String[] list;
             try {
                 org.json.JSONArray arr = new org.json.JSONArray(urlsJson);
@@ -299,7 +541,13 @@ public class MainActivity extends Activity {
         try {
             int c = Color.parseColor(bgColor);
             Window w = getWindow();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // edge-to-edge：状态栏透明（topbar 沉浸）；底部由壳 padding 避让，
+                // 小白条区域显示窗口背景——随主题同步刷新
+                w.setStatusBarColor(Color.TRANSPARENT);
+                w.setNavigationBarColor(Color.TRANSPARENT);
+                w.getDecorView().setBackgroundColor(c);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 w.setStatusBarColor(c);
                 w.setNavigationBarColor(c);
             }
@@ -355,6 +603,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        synchronized (this) { pendingExport = null; pendingExportId = null; exportBusy = false; }
+        if (fileCallback != null) { fileCallback.onReceiveValue(null); fileCallback = null; }
         if (updater != null) {
             updater.cancel();
             updater = null;
