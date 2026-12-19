@@ -17,6 +17,39 @@
   const U = YB.util;
   const { norm, clamp, num } = U;
 
+  // 只有逐代码命中的源记录才能成为题材归属；行业与题材分别保留。
+  function conceptsOf(x) {
+    const seen = new Set();
+    return (Array.isArray(x && x.concepts) ? x.concepts : []).filter(function (c) {
+      if (!c || !c.name || c.source !== 'ths-block-top' || c.scope !== 'limit-up-sample' ||
+          !/^\d{4}-\d\d-\d\d$/.test(c.asOf || '') || !(c.observedAt > 0) || seen.has(c.name)) return false;
+      seen.add(c.name); return true;
+    });
+  }
+  function originalIndustry(x) { return x && (x.hybk || (!conceptsOf(x).length && x.industry)) || ''; }
+  function industrySector(x) {
+    const ind=originalIndustry(x);
+    // 新记录明确区分同名行业与概念；旧历史字符串仅保留为旧口径。
+    return ind && ind!=='其他' ? (x.hybk ? '行业 · '+ind : ind) : '';
+  }
+  function primarySector(x) {
+    return conceptsOf(x).some(c=>c.name===x.industry) ? x.industry : industrySector(x) || '其他';
+  }
+  function sectorNames(x) {
+    const names = conceptsOf(x).map(c => c.name), ind = industrySector(x);
+    if (ind && names.indexOf(ind) < 0) names.push(ind);
+    return names.length ? names : ['其他'];
+  }
+  function themeKeys(x) {
+    const keys = conceptsOf(x).map(c => 'concept:' + c.name), ind = originalIndustry(x);
+    if (ind && ind !== '其他') keys.push('industry:' + ind);
+    return keys;
+  }
+  function membershipFields(x) {
+    return { industry: x && x.industry || '其他', hybk: originalIndustry(x),
+      concepts: conceptsOf(x).map(c => Object.assign({}, c)) };
+  }
+
   /* ==========================================================
    * L1 · 情绪周期引擎（文档第三章）
    * ========================================================== */
@@ -167,22 +200,10 @@
    * 「市场高度被压制在 2-3 板时，短线基本没有参与价值，此时只能聚焦龙头。」
    */
   const HEIGHT_ADVICE = {
-    '极度压制': {
-      title: '最高只有 2 板',
-      text: '近5日连板高度较低，按当前策略暂停新增接力仓位，等待高度与承接改善。'
-    },
-    '高度压制': {
-      title: '天花板在 3 板',
-      text: '近5日高度在3板附近，策略收紧非核心接力；这不是价格不能继续上涨的上限。'
-    },
-    '空间尚可': {
-      title: '高度 4-5 板',
-      text: '近5日高度4至5板，优先观察核心与容量标的；高度差不等于可获得的收益空间。'
-    },
-    '空间打开': {
-      title: '高度 6 板以上',
-      text: '连板高度较高，仍需分别确认市场风险、价格承接与可成交条件。'
-    }
+    '极度压制': { title: '最高 2 板', text: '暂停新增接力，等高度与承接改善' },
+    '高度压制': { title: '天花板 3 板', text: '收紧非核心接力' },
+    '空间尚可': { title: '高度 4-5 板', text: '优先核心与容量标的' },
+    '空间打开': { title: '高度 6 板以上', text: '仍需确认风险、承接与可成交' }
   };
 
   /** 各阶段仓位上限（%），文档 3.3 + 第八章 */
@@ -512,14 +533,16 @@
     const out = [];
     let cur = null;
     const keyOf = (d) => {
-      const dt = new Date(d.replace(/-/g, '/'));
-      if (unit === 'month') return dt.getFullYear() + '-' + (dt.getMonth() + 1);
+      const iso = String(d).replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
+      const dt = new Date(iso + 'T00:00:00Z');
+      if (isNaN(dt.getTime())) return iso;
+      if (unit === 'month') return iso.slice(0, 7);
       if (unit === 'week') {
-        const onejan = new Date(dt.getFullYear(), 0, 1);
-        const week = Math.ceil(((dt - onejan) / 86400000 + onejan.getDay() + 1) / 7);
-        return dt.getFullYear() + '-w' + week;
+        /* 以周一为锚：跨年的同一自然周（12/29–1/4）不能被拆成两周。 */
+        const monday = new Date(dt.getTime() - ((dt.getUTCDay() + 6) % 7) * 86400000);
+        return monday.toISOString().slice(0, 10);
       }
-      return d;
+      return iso;
     };
     for (let i = 0; i < bars.length; i++) {
       const b = bars[i];
@@ -563,8 +586,9 @@
 
     /* 今日：涨停家数 / 中军 / 板块内强势股相对强度 */
     const map = {};
-    (pool || []).forEach(function (x) {
-      const k = x.industry || '其他';
+    const seenToday = new Set(), seenExtra = new Set(), seenPrev = new Set();
+    (pool || []).forEach(function (x) { sectorNames(x).forEach(function (k) {
+      const id = k + ':' + x.code; if (seenToday.has(id)) return; seenToday.add(id);
       const m = map[k] || (map[k] = {
         name: k, count: 0, maxBoards: 0, zhongjun: false,
         resPcts: [], earlyMove: false, premiumPcts: [], prevCount: 0, days: 0
@@ -574,21 +598,23 @@
       if (x.floatCap >= 150e8 && x.amount >= 10e8) m.zhongjun = true;
       /* 题材连续上榜天数（同花顺 block_top 的 days）：连续两天以上就是"这条线还在"，
          这是复盘里「机器人连续两天最强」最直接的量。用行业口径时该值为 0，不参与。 */
-      if ((x.conceptDays || 0) > m.days) m.days = x.conceptDays;
-    });
-    (extras || []).forEach(function (x) {
-      const k = x.industry || '其他';
+      const member = conceptsOf(x).find(c => c.name === k);
+      if (member && member.days > m.days) m.days = member.days;
+      else if (!conceptsOf(x).length && (x.conceptDays || 0) > m.days) m.days = x.conceptDays;
+    }); });
+    (extras || []).forEach(function (x) { sectorNames(x).forEach(function (k) {
+      const id = k + ':' + x.code; if (seenExtra.has(id) || seenToday.has(id)) return; seenExtra.add(id);
       const m = map[k];
       if (!m) return;                       // 只评判今天已有涨停的板块
       if (x.pct != null && isFinite(x.pct)) m.resPcts.push(x.pct);
-    });
+    }); });
 
     /* 昨日：老龙提前异动 / 溢价验证 / 想象力
        板块昨日涨停家数（prevCount）始终是事实；
        但周末/节假日/盘前拿到的行情是涨停当天的快照（ctx.prevQuotesValid=false），
        基于 pct 的「溢价验证 / 老龙异动」失真，跳过不参与特征计数。 */
-    prevPool.forEach(function (x) {
-      const k = x.industry || '其他';
+    prevPool.forEach(function (x) { sectorNames(x).forEach(function (k) {
+      const id = k + ':' + x.code; if (seenPrev.has(id)) return; seenPrev.add(id);
       const m = map[k];
       if (!m) return;
       m.prevCount++;
@@ -597,7 +623,7 @@
       if (!q || !isFinite(q.pct)) return;
       m.premiumPcts.push(q.pct);
       if (q.pct > 1 && q.pct < 8.5) m.earlyMove = true;   // 涨了但没封板
-    });
+    }); });
 
     const list = Object.keys(map).map(function (k) {
       const m = map[k];
@@ -616,14 +642,17 @@
       let featureCount = 0;
       Object.keys(features).forEach(function (k2) { if (features[k2]) featureCount++; });
 
-      const block = (c.blocks || []).filter(function (b) { return b.name === k; })[0];
+      /* 行业口径分组没有概念整体涨幅来源（blocks 只有概念名），不能伪造
+         「unknown」再让开仓门槛把它当成待确认：那会让所有未命中概念的票
+         在东财行业口径下永久不可买。概念分组才带广度。 */
+      const isIndustry = k.indexOf('行业 · ') === 0;
+      const block = isIndustry ? null : (c.blocks || []).filter(function (b) { return b.name === k; })[0];
       const blockFresh = block && block.asOf === (c.asOf || cstDateStr()) && !block.stale &&
         block.observedAt > 0 && Date.now() - block.observedAt >= 0 && Date.now() - block.observedAt <= 6 * 60000;
       const change = blockFresh && typeof block.change === 'number' && isFinite(block.change) ? block.change : null;
-      const breadth = { state: change == null ? 'unknown' : change < 0 ? 'weak' : 'positive',
+      const breadth = isIndustry ? null : { state: change == null ? 'unknown' : change < 0 ? 'weak' : 'positive',
         pct: change, pause: change != null && change < 0, scope: 'concept-index',
-        text: change == null ? '题材整体涨幅待确认' : '题材整体 ' + (change >= 0 ? '+' : '') + change.toFixed(2) + '%' +
-          (change < 0 ? '，高标强度尚未扩散' : '，全成分上涨比例待确认') };
+        text: change == null ? '题材数据待确认' : '题材 ' + (change >= 0 ? '+' : '') + change.toFixed(2) + '%' };
       return {
         name: k,
         count: m.count,
@@ -646,30 +675,7 @@
         (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);   /* 2026-11-28:并列按名字,消除刷新间顺序抖动 */
     });
 
-    /* 母题让位（2026-11-28，R-D0-08）：机器人概念 ⊇ 人形机器人这类成分
-       高度重叠的概念对，各自都满足「批量+特征≥3」时会被判成两条主线——
-       板块榜双金标，实际是同一个题材拆出来的两层标签。
-       重叠判定不在引擎里做：每个票只归一个板块，池内成员集合天然不相交，
-       比不出重叠；嵌套关系只存在于 block_top 的成分数据里，由 app 层
-       （nestedFromBlocks）算好传入 ctx.nested = {子概念: 母题}。
-       这里只负责应用：nested 的概念 isMainline 置否、排序垫底，
-       成员标签随之从「主线」变「支线」。 */
-    if (c.nested && Object.keys(c.nested).length) {
-      list.forEach(function (m) {
-        if (c.nested[m.name]) {
-          m.nestedIn = c.nested[m.name];
-          m.isMainline = false;
-        }
-      });
-      /* 降级发生在原排序之后，必须按「主线优先、子概念垫底」重排一遍 */
-      list.sort(function (a, b) {
-        return (Number(b.isMainline) - Number(a.isMainline)) ||
-          ((a.nestedIn ? 1 : 0) - (b.nestedIn ? 1 : 0)) ||
-          (b.featureCount - a.featureCount) || (b.count - a.count) ||
-          (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-      });
-    }
-
+    // 榜单样本重合不能证明业务上的母子关系，不再自动压低另一板块。
     const byName = {};
     list.forEach(function (m) { byName[m.name] = m; });
     return { map: byName, list: list };
@@ -682,10 +688,11 @@
   /** 板块分组 → 每个行业的涨停家数与内部排序 */
   function buildSectors(pool) {
     const map = {};
-    pool.forEach((x) => {
-      const k = x.industry || '其他';
+    const seen = new Set();
+    (pool || []).forEach(x => sectorNames(x).forEach(k => {
+      const id = k + ':' + x.code; if (seen.has(id)) return; seen.add(id);
       (map[k] = map[k] || []).push(x);
-    });
+    }));
     Object.keys(map).forEach((k) => {
       map[k].sort((a, b) => (b.boards - a.boards) || (b.sealAmount - a.sealAmount));
     });
@@ -715,11 +722,12 @@
    */
   function scoreLimitUpStock(x, ctx, heightCap) {
     const cap = heightCap || 8;
-    const sectorArr = ctx.sectors[x.industry] || [x];
+    const sectorKey=primarySector(x);
+    const sectorArr = ctx.sectors[sectorKey] || [x];
     const sectorSize = sectorArr.length;
     const rank = sectorArr.indexOf(x);
-    const maxBoards = ctx.sectorMax[x.industry] || x.boards;
-    const maxFloat = ctx.sectorMaxFloat[x.industry] || x.floatCap;
+    const maxBoards = ctx.sectorMax[sectorKey] || x.boards;
+    const maxFloat = ctx.sectorMaxFloat[sectorKey] || x.floatCap;
 
     const parts = {};
     const tags = [];
@@ -790,11 +798,11 @@
     let blacklisted = false;
     const isZhongJun = tags.indexOf('中军') >= 0;
     const isFollower = tags.indexOf('跟风') >= 0;
-    const mlSec = ctx.mainline && ctx.mainline[x.industry];
+    const mlSec = ctx.mainline && ctx.mainline[sectorKey];
     const em = ctx.emotion;
     /* 补涨龙接力上下文：本板块昨日龙头今日断板了吗（buildRelayContext） */
     /* 补涨链的输入是「同题材」，行业缺失时同题材=全市场，结论无意义 */
-    const rl = degraded ? null : (ctx.relay && ctx.relay[x.industry]);
+    const rl = degraded ? null : (ctx.relay && ctx.relay[sectorKey]);
     const relayNode = !!(rl && rl.broke && rl.h >= 2);
 
     /* 封死锁筹：早盘封死 + 几乎不开板 + 封单厚 → 成交额被涨停板截断。
@@ -975,7 +983,7 @@
       sectorSize,
       sealRatio,
       headroom, relay, relayText,
-      sector: x.industry,
+      sector: sectorKey,
       // 补涨节点信息（个股页 reasons 用）：仅断板日的同题材首板携带
       relayNode: relayNode && b === 1
         ? { h: rl.h, expectedLo: rl.expectedLo, expectedHi: rl.expectedHi } : null,
@@ -1123,14 +1131,8 @@
 
   /** mainSector是地位，不能作为同一题材的证据。 */
   function sameTheme(a, b, nested) {
-    const left = a && (a.themeId || a.industry), right = b && (b.themeId || b.industry);
-    if (!left || !right || left === '其他' || right === '其他') return false;
-    function root(k) {
-      const seen = {};
-      while (nested && nested[k] && !seen[k]) { seen[k] = true; k = nested[k]; }
-      return k;
-    }
-    return root(left) === root(right);
+    const left = themeKeys(a), right = themeKeys(b);
+    return left.some(k => right.indexOf(k) >= 0);
   }
 
   /** 只对事先固定的锚点集合评估即时风险，不改变总龙身份。 */
@@ -1156,7 +1158,7 @@
       globalPause: damaged.length >= 2, anchors: rows, affected: damaged, asOf: c.asOf || cstDateStr(),
       text: damaged.length ? damaged.map(function (r) { return (r.name || r.code) + ' ' + r.pct.toFixed(2) + '%'; }).join('、') +
         (damaged.length >= 2 ? '：旧核心同步受损，短线暂停新增' : '：核心严重受损，相关标的暂停新增')
-        : unknown || !rows.length ? '核心报价待确认，身份不代表当前买点' : '核心身份与当前风险分别跟踪' };
+        : unknown || !rows.length ? '核心报价待确认' : '未见异常' };
   }
 
   /** 分时确认只记录已观察到的承接，不从日线推造回封，不假定排队成交。 */
@@ -1185,15 +1187,15 @@
     if (q.high < q.low || Math.max(q.price, q.open) > q.high + 0.005 || Math.min(q.price, q.open) < q.low - 0.005) return result('unknown', '日内价格范围异常');
     const b = limitBounds(q);
     if (!(b.up > 0 && b.down > 0)) return result('unknown', '涨跌停边界未确认');
-    if (q.price <= b.down + 0.005) return result('locked', '当前跌停，新增与退出成交均不作保证');
+    if (q.price <= b.down + 0.005) return result('locked', '跌停，成交不作保证');
     const touched = q.high >= b.up - 0.005;
     if (q.price >= b.up - 0.005) return result(q.high - q.low <= 0.005 ? 'locked' : 'opened-unconfirmed',
-      q.high - q.low <= 0.005 ? '涨停一字，等待可成交机会' : '当前封板，开板记录不代表能成交');
+      q.high - q.low <= 0.005 ? '一字涨停，等开板' : '封板中，等开板');
     if (touched) {
       const p = c.proof;
       if (!(p && p.code === q.code && p.date === (c.asOf || cstDateStr()) && p.quoteTime === q.time &&
           Math.abs(p.price - q.price) <= 0.005 && p.riskPct > 0 && p.riskPct <= num(c.stopPct, 6))) {
-        return result('opened-unconfirmed', '开板后承接与结构风险待确认');
+        return result('opened-unconfirmed', '开板，承接待确认');
       }
     }
     return result('confirmed', touched ? '分时承接已观察到，仍需按现价与额度执行' : '当前价格未封死，实际买点仍需核验');
@@ -1201,12 +1203,12 @@
 
   function premiumState(stats, context) {
     const p = stats;
-    if (!p || !p.complete || p.count < 20 || p.weekend || p.date !== ((context || {}).asOf || cstDateStr())) return { state: 'unknown', pause: false, text: '昨停分布覆盖或日期不足，仅作观察' };
+    if (!p || !p.complete || p.count < 20 || p.weekend || p.date !== ((context || {}).asOf || cstDateStr())) return { state: 'unknown', pause: false, text: '覆盖不足，仅作观察' };
     const weak = p.median < 0 && p.redRate < 0.5;
     const split = p.avg > 0 && p.median <= 0 && p.redRate < 0.5;
     return { state: split ? 'split' : weak ? 'weak' : 'normal', pause: split || weak,
-      text: split ? '少数强股抬高均值，中位溢价与翻红率未确认赚钱效应' : weak
-        ? '昨停中位溢价为负且翻红不足一半，短线新增等待修复' : '昨停分布未触发新增约束',
+      text: split ? '均值被少数强股抬高，中位与翻红不足' : weak
+        ? '中位为负、翻红不足一半，等待修复' : '未见异常',
       down5: p.down5, count: p.count, date: p.date };
   }
 
@@ -1593,8 +1595,8 @@
    * 为什么需要：现有「主动性」只看封板时间与炸板次数，把三种完全不同的
    * 盘口记成同一件事：
    *   ① 被动炸板   封单被吃、反复开板         → 弱，该扣分
-   *   ② 主动压盘   贴着异动线（3日 ~20%）尾盘砸 → 主力控节奏，不该按烂板算
-   *   ③ 尾盘投河   14:30 后一路阴跌、收在均价下 → 资金撤退，次日低开概率高
+   *   ② 近线回落   偏离估算靠近参考线且尾盘回落，只描述共现现象
+   *   ③ 尾盘急跌   14:30 后回落、收在均价下，不推断资金意图
    *
    * 输入是分时（S.minuteData：[{t 分钟序号, price, avg 当日均价}]），
    * 加上 3 日累计涨幅（贴线判断要用），输出可直接打标签的结论。
@@ -1609,12 +1611,13 @@
     let high = -Infinity;
     minutes.forEach(function (m) { if (m.price > high) high = m.price; });
 
-    /* 14:30 = 870 分钟；数据不全（停牌/新股）时退化为最后 30 分钟 */
+    // 14:30以前还没有尾盘证据，不能把早盘最后30点改名为尾盘。
+    if (!(last.t >= 870)) return null;
     let base = null;
     for (let i = 0; i < minutes.length; i++) {
       if (minutes[i].t >= 870) { base = minutes[i].price; break; }
     }
-    if (base == null) base = minutes[Math.max(0, minutes.length - 30)].price;
+    if (base == null) return null;
 
     const tail = base > 0 ? (close / base - 1) * 100 : 0;
     const vsHigh = high > 0 ? (close / high - 1) * 100 : 0;
@@ -1623,17 +1626,16 @@
     let kind = '平稳';
     let text = '尾盘 ' + (tail >= 0 ? '+' : '') + tail.toFixed(1) + '%';
 
-    /* 贴异动线 + 尾盘回落 → 主动压盘（不是烂板） */
+    /* 偏离估算与回落同时出现，不解释为主动控盘。 */
     const dev3 = ctx && ctx.dev3 != null ? ctx.dev3 : null;
     const line3 = ctx && ctx.line3 ? ctx.line3 : 0.20;
-    const nearLine = dev3 != null && dev3 >= line3 - 0.015 && dev3 <= line3 + 0.02;
+    const nearLine = !!(ctx && ctx.state === 'estimate' && dev3 != null && dev3 >= line3 - 0.015 && dev3 <= line3 + 0.02);
     if (nearLine && tail <= -1.0) {
-      kind = '压盘';
-      text = '贴异动线（3日 ' + (dev3 * 100).toFixed(1) + '%）尾盘回落 ' +
-        tail.toFixed(1) + '%，主动压盘';
+      kind = '近线回落';
+      text = '偏离估算近参考线（3日 ' + (dev3 * 100).toFixed(1) + '%），尾盘回落 ' + tail.toFixed(1) + '%；原因待核';
     } else if (tail <= -1.5) {
       kind = '投河';
-      text = '尾盘投河 ' + tail.toFixed(1) + (aboveVwap ? '' : '，收在均价下');
+      text = '尾盘急跌 ' + tail.toFixed(1) + '%' + (aboveVwap ? '' : '，收在均价下');
     } else if (tail >= 0.5 && aboveVwap) {
       kind = '走强';
       text = '尾盘走强 ' + (tail >= 0 ? '+' : '') + tail.toFixed(1) + '%，均价上方';
@@ -1645,27 +1647,68 @@
     };
   }
 
-  /**
-   * 异动空间：离「3 日异动线」和「10 日严重异常波动线」还有多远。
-   * 主板 3 日 20% / 创业板科创板 30%，10 日 100%（触发停牌核查）。
-   * 只做提示，不进评分——实测贴线与越线的次日晋级率差在 0.4 个百分点内。
-   */
-  function alertRoom(bars, code) {
-    if (!bars || bars.length < 11) return null;
-    const gem = /^(30|68)/.test(String(code || ''));
-    const line3 = gem ? 0.30 : 0.20;
-    const c = bars.map(function (b) { return b.close; });
-    const n = c.length;
-    const dev3 = c[n - 4] > 0 ? c[n - 1] / c[n - 4] - 1 : null;
-    const gain10 = c[n - 11] > 0 ? c[n - 1] / c[n - 11] - 1 : null;
-    return {
-      dev3: dev3, line3: line3,
-      room3: dev3 == null ? null : (line3 - dev3) * 100,
-      near3: dev3 == null ? false : dev3 >= line3 - 0.015,
-      gain10: gain10, line10: 1,
-      room10: gain10 == null ? null : (1 - gain10) * 100,
-      severe: gain10 == null ? false : gain10 >= 1
+  // 沪深交易规则2026版：区间涨幅之差。这里只提供滚动估算，不代替公告及重算周期。
+  function alertRule(code) {
+    const c = String(code || '').replace(/^(sh|sz|bj)/i,'');
+    if (/^68\d{4}$/.test(c)) return { board:'科创板', line3:.30, benchmarkCode:'sh000688', benchmarkName:'科创50' };
+    if (/^30\d{4}$/.test(c)) return { board:'创业板', line3:.30, benchmarkCode:'sz399102', benchmarkName:'创业板综' };
+    if (/^60\d{4}$/.test(c)) return { board:'沪市主板', line3:.20, benchmarkCode:'sh000002', benchmarkName:'上证A股' };
+    if (/^00\d{4}$/.test(c)) return { board:'深市主板', line3:.20, benchmarkCode:'sz399107', benchmarkName:'深证A股' };
+    return null;
+  }
+  function alertRoom(bars, code, context) {
+    if (!Array.isArray(bars) || bars.length < 4) return null;
+    const c = context || {}, rule = alertRule(code), end = bars[bars.length-1];
+    const date = value => String(value || '').replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
+    const gain = n => bars.length > n && bars[bars.length-1-n].close > 0 && end.close > 0
+      ? end.close / bars[bars.length-1-n].close - 1 : null;
+    const r = { state:'unknown', asOf:date(end.date), gain3:gain(3), gain10:gain(10), gain30:gain(30),
+      dev3:null, dev10:null, dev30:null, line3:rule ? rule.line3 : null, line10:1, line30:2,
+      room3:null, room10:null, room30:null, near3:false, severe:null, benchmark:rule,
+      source:c.source || bars.source || 'unrecorded', adjustment:c.adjustment || 'unverified',
+      observedAt:c.observedAt || null, quoteTime:c.quoteTime || '', provisional:!!(c.quoteTime && String(c.quoteTime).slice(11,16)<'15:00'),
+      reason:'缺对应基准指数', caveat:'滚动估算；未核公告重算、无涨跌幅限制日及异动次数；以交易所公告为准' };
+    if (!rule) { r.reason='该市场暂未覆盖监管口径'; return r; }
+    if (r.asOf<'2026-07-06') { r.reason='该历史日期未覆盖对应规则版本'; return r; }
+    if (/ST|退/i.test(c.name || '') || c.noPriceLimit || c.corporateAction) {
+      r.reason='特殊证券状态需核验，暂不套用普通股参考线'; return r;
+    }
+    if (c.adjustment !== 'qfq' && c.adjustment !== 'hfq' && c.adjustment !== 'verified-adjusted') {
+      r.reason='复权口径未确认'; return r;
+    }
+    if (c.asOf && date(c.asOf) !== r.asOf) { r.reason='股票K线日期滞后'; return r; }
+    if (c.benchmarkCode !== rule.benchmarkCode || !Array.isArray(c.benchmarkBars)) return r;
+    const idx=c.benchmarkBars, imap={}, seen=new Set();
+    let badDates=false;
+    bars.forEach((v,i) => {
+      const d=date(v.date);
+      if (!/^\d{4}-\d\d-\d\d$/.test(d) || seen.has(d) || i>0 && d<=date(bars[i-1].date)) badDates=true;
+      seen.add(d);
+    });
+    if (badDates) { r.reason='股票日期重复或乱序'; return r; }
+    let invalid=false;
+    idx.forEach((v,i)=>{ const d=date(v.date); if (!/^\d{4}-\d\d-\d\d$/.test(d) || imap[d] ||
+      i>0 && d<=date(idx[i-1].date) || !Number.isFinite(v.close) || !(v.close>0)) invalid=true; imap[d]=v; });
+    if (invalid || !idx.length || date(idx[idx.length-1].date)!==r.asOf) { r.reason='基准指数日期未对齐'; return r; }
+    const deviation = n => {
+      if (bars.length<=n) return null;
+      const sample=bars.slice(-n-1), first=date(sample[0].date), last=r.asOf;
+      if (first<'2026-07-06') return null;
+      const window=idx.filter(v=>date(v.date)>=first && date(v.date)<=last);
+      if (window.length!==sample.length || sample.some((v,i)=>date(v.date)!==date(window[i].date) || !Number.isFinite(v.close) || !(v.close>0))) return null;
+      return gain(n) - (window[window.length-1].close/window[0].close-1);
     };
+    r.dev3=deviation(3); r.dev10=deviation(10); r.dev30=deviation(30);
+    if (r.dev3==null) { r.reason='交易日期不连续或基准缺失（可能停牌）'; return r; }
+    r.state='estimate'; r.reason='';
+    r.room3=(r.line3-r.dev3)*100; r.room10=r.dev10==null?null:(1-r.dev10)*100;
+    r.room30=r.dev30==null?null:(2-r.dev30)*100;
+    r.near3=r.dev3>=r.line3-.015 && r.dev3<=r.line3+.02;
+    const severeHit=r.dev10!=null && r.dev10>=1-1e-10 || r.dev30!=null && r.dev30>=2-1e-10;
+    r.severe=severeHit ? true : r.dev10!=null && r.dev30!=null ? false : null;
+    r.upperCrossed=r.dev3>=r.line3-1e-10;
+    r.lowerCrossed=r.dev3<=-r.line3+1e-10 || r.dev10!=null && r.dev10<=-.5+1e-10 || r.dev30!=null && r.dev30<=-.7+1e-10;
+    return r;
   }
 
   /**
@@ -1733,11 +1776,11 @@
     const init = initiativeScore(c);
     const pos = ctx.heightCap > 0
       ? Math.min((c.boards || 0) / ctx.heightCap, 1) * 6 : 0;
-    const arr = ctx.bySector[c.industry || '其他'] || [];
-    const sec = (arr.length && arr[0] === c) ? 4 : 1.5;
+    const arr = ctx.bySector[primarySector(c)] || [];
+    const sec = c.industry && c.industry!=='其他' && arr.length && arr[0] === c ? 4 : 1.5;
     /* 审美·题材地位：主线板块的票加 4/3 分/特征，封顶 4 分。
        没传主线数据时为 0。 */
-    const ml = ctx.mainlineMap && c.industry ? ctx.mainlineMap[c.industry] : null;
+    const ml = ctx.mainlineMap && c.industry ? ctx.mainlineMap[primarySector(c)] : null;
     const main = ml ? Math.min(3, ml.featureCount) * 4 / 3 : 0;
     return {
       tr: tr.total, pop: pop, str: str, init: init, pos: pos, sec: sec, main: main,
@@ -1758,10 +1801,9 @@
 
     // 板块内按成交额排序，用于判断「板块第一」
     const bySector = {};
-    candidates.forEach(function (c) {
-      const k = c.industry || '其他';
-      (bySector[k] = bySector[k] || []).push(c);
-    });
+    candidates.forEach(c => sectorNames(c).forEach(k => {
+      if (!(bySector[k] || []).some(x=>x.code===c.code)) (bySector[k] = bySector[k] || []).push(c);
+    }));
     Object.keys(bySector).forEach(function (k) {
       bySector[k].sort(function (a, b) { return (b.amount || 0) - (a.amount || 0); });
     });
@@ -1862,7 +1904,7 @@
     const seen = {};
     const arr = [];
     (pool || []).forEach(function (x) {
-      if ((x.industry || '其他') !== name) return;
+      if (sectorNames(x).indexOf(name) < 0 || seen[x.code]) return;
       seen[x.code] = 1;
       arr.push(x);
     });
@@ -1872,7 +1914,7 @@
     // 只是审美分里身位、封单两项为 0，自然排在涨停股后面。
     (extra || []).forEach(function (x) {
       if (!x || !x.code || seen[x.code]) return;
-      if ((x.industry || '其他') !== name) return;
+      if (sectorNames(x).indexOf(name) < 0) return;
       if (!(x.pct > 0)) return;
       seen[x.code] = 1;
       arr.push(Object.assign({}, x, {
@@ -1928,10 +1970,9 @@
   function buildRelayContext(pool, prevPool) {
     if (!prevPool || !prevPool.length) return {};
     const prevBy = {};
-    prevPool.forEach((x) => {
-      const k = x.industry || '其他';
-      (prevBy[k] = prevBy[k] || []).push(x);
-    });
+    prevPool.forEach(x => sectorNames(x).forEach(k => {
+      if (!(prevBy[k] || []).some(p => p.code === x.code)) (prevBy[k] = prevBy[k] || []).push(x);
+    }));
     const todayCodes = new Set(pool.map((x) => x.code));
     const relay = {};
     Object.keys(prevBy).forEach((k) => {
@@ -1983,7 +2024,7 @@
       list.forEach(function (x) {
         /* 2026-11-28 修复:「其他」/缺失行业不挂主线/支线标签(伪板块无审美意义) */
         if (!x.industry || x.industry === '其他') return;
-        const m = o.mainline[x.industry];
+        const m = o.mainline[primarySector(x)];
         if (!m) return;
         x.sectorBreadth = m.breadth || null;
         x.mainlineCount = m.featureCount;
@@ -2082,7 +2123,7 @@
     }
 
     return {
-      list: list, sectors: sectorRank(pool, 10),
+      list: list, sectors: sectorRank(pool, 100),
       heightCap: heightCap, leader: leader, focusOnly: focusOnly
     };
   }
@@ -2511,8 +2552,11 @@
     const pct = (a, b) => (b > 0 ? (a / b - 1) * 100 : 0);
     const th = limitThreshold(code);
     /* 突破日：近 8 日内放量大阳（≈涨停），收盘创前 20 日新高 */
+    /* 从最近一天往回找：先找到的才是「这一次」突破。旧实现从 8 天前
+       往前扫，遇到最老的那次就停——它的距离通常是 7，随后又被 dist>6
+       丢掉，于是 1~6 天前的有效突破永远轮不到。 */
     let brk = -1;
-    for (let j = n - 8; j <= n - 1; j++) {
+    for (let j = n - 1; j >= n - 8; j--) {
       if (j < 21) continue;
       const chg = pct(bars[j].close, bars[j - 1].close);
       let prevTop = -Infinity;
@@ -3431,8 +3475,8 @@
     // L2
     volMA, ma, position, aggregate,
     // L3
-    shortPool, sectorRank, buildSectors, pickLeader, leaderScore,
-    trendOfBars, trendParts, popAmount, sealedLocked, tailStats, alertRoom, sealProfile, hhmm, reconcileCounts, initiativeScore, aggregateBars, returnCorr, limitUpFollowCount, limitChg, firstLianbanStart, premiumStats, trendBroken, pickByTrend, stabilizePhase, PHASE_ORDER, cstDateStr,
+    shortPool, sectorRank, buildSectors, conceptsOf, originalIndustry, industrySector, primarySector, sectorNames, themeKeys, membershipFields, pickLeader, leaderScore,
+    trendOfBars, trendParts, popAmount, sealedLocked, tailStats, alertRule, alertRoom, sealProfile, hhmm, reconcileCounts, initiativeScore, aggregateBars, returnCorr, limitUpFollowCount, limitChg, firstLianbanStart, premiumStats, trendBroken, pickByTrend, stabilizePhase, PHASE_ORDER, cstDateStr,
     rankMainlines,
     sectorDetail, aesthetic, aestheticGrade,
     analyzeSwing, swingPatterns, detectSignals, detectShakeout, prioritizedSignals, evidenceText,

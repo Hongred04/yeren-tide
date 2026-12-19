@@ -21,7 +21,10 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.util.Base64;
+import android.widget.Toast;
 
+import java.io.OutputStream;
 import java.security.MessageDigest;
 
 /**
@@ -44,6 +47,9 @@ public class MainActivity extends Activity {
     private WebView web;
     private Updater updater;
     private ValueCallback<Uri[]> fileCallback;
+    private byte[] pendingExport;
+    private String pendingExportId;
+    private boolean exportBusy;
     private final String bridgeToken = java.util.UUID.randomUUID().toString();
     /* 系统栏留白（状态栏/小白条），edge-to-edge 模式下注入页面 CSS 变量 */
     private int safeTop = 0;
@@ -348,10 +354,69 @@ public class MainActivity extends Activity {
                 ? new Uri[]{ data.getData() } : null);
             fileCallback = null;
         }
+        if (requestCode == 7302) {
+            final byte[] bytes;
+            final String id;
+            synchronized (this) { bytes = pendingExport; id = pendingExportId; pendingExport = null; pendingExportId = null; }
+            if (bytes == null || id == null) {
+                // 结果晚到或没有待写内容时也必须解除占位，否则之后所有保存都会被拒绝。
+                synchronized (this) { exportBusy = false; }
+                return;
+            }
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                finishExport(id, false, "已取消保存"); return;
+            }
+            final Uri destination = data.getData();
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try (OutputStream output = getContentResolver().openOutputStream(destination, "wt")) {
+                        if (output == null) throw new java.io.IOException("无法打开保存位置");
+                        output.write(bytes); output.flush();
+                    } catch (Exception e) { finishExport(id, false, "保存失败，请重新导出：" + e.getMessage()); return; }
+                    finishExport(id, true, "文件已保存");
+                }
+            }, "yeren-export").start();
+        }
+    }
+
+    private void finishExport(final String id, final boolean ok, final String message) {
+        synchronized (this) { exportBusy = false; }
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (web == null) return;
+                web.evaluateJavascript("window.__ybFileSaved&&window.__ybFileSaved(" + jsonStr(id) + "," + ok + "," + jsonStr(message) + "," + jsonStr(bridgeToken) + ")", null);
+                Toast.makeText(MainActivity.this, message, Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     /** 前后端约定：JS 侧切主题时把背景色同步给状态栏 */
     public class Bridge {
+        @JavascriptInterface
+        public boolean saveFile(final String name, final String mime, String data, final String id, String token) {
+            if (!bridgeToken.equals(token) || name == null || id == null || data == null ||
+                !name.matches("[a-zA-Z0-9._-]{1,120}") || id.length() > 100 || data.length() > 44739248 ||
+                !("application/zip".equals(mime) || "application/json".equals(mime))) return false;
+            synchronized (MainActivity.this) { if (exportBusy) return false; exportBusy = true; }
+            try {
+                byte[] decoded = Base64.decode(data, Base64.NO_WRAP);
+                if (decoded.length > 32 * 1024 * 1024) throw new IllegalArgumentException("导出超过32MB");
+                synchronized (MainActivity.this) { pendingExport = decoded; pendingExportId = id; }
+            } catch (Exception e) { synchronized (MainActivity.this) { exportBusy = false; pendingExport = null; pendingExportId = null; } return false; }
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Intent target = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                        target.addCategory(Intent.CATEGORY_OPENABLE); target.setType(mime); target.putExtra(Intent.EXTRA_TITLE, name);
+                        startActivityForResult(target, 7302);
+                    } catch (Exception e) {
+                        synchronized (MainActivity.this) { pendingExport = null; pendingExportId = null; }
+                        finishExport(id, false, "无法打开保存位置，请重试");
+                    }
+                }
+            });
+            return true;
+        }
         @JavascriptInterface
         public void setTheme(String bgColor) {
             final String c = bgColor;
@@ -538,6 +603,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        synchronized (this) { pendingExport = null; pendingExportId = null; exportBusy = false; }
         if (fileCallback != null) { fileCallback.onReceiveValue(null); fileCallback = null; }
         if (updater != null) {
             updater.cancel();

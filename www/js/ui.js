@@ -3,10 +3,31 @@
  * ============================================================ */
 (function (YB) {
   'use strict';
-  if(YB.require)YB.require("ui",["util","engine","pf","kline","shadow"]);
+  if(YB.require)YB.require("ui",["util","engine","pf","kline"]);
 
   const U = YB.util, E = YB.engine;
   const esc = U.escapeHtml;
+
+  function membershipHtml(x) {
+    const concepts=E.conceptsOf(x), ind=E.originalIndustry(x);
+    if (!concepts.length && (!ind || ind==='其他')) return '';
+    const chips=concepts.map(c=>'<button class="tag" data-sector="'+esc(c.name)+'" title="'+esc(c.asOf+' · 同花顺涨停样本'+(c.stale?' · 缓存待更新':''))+'">'+esc(c.name)+(c.name===x.industry?' · 主展示':'')+'</button>');
+    if (ind && ind!=='其他') chips.push('<button class="tag" data-sector="'+esc(E.industrySector(x))+'">行业 · '+esc(ind)+'</button>');
+    return '<div class="membership-tags">'+chips.join('')+'</div>'+(concepts.length
+      ? '<div class="footer-note membership-source">同花顺涨停样本 · '+esc(concepts[0].asOf)+(concepts.some(c=>c.stale)?' · 缓存待更新':'')+'</div>':'');
+  }
+  function alertHtml(r) {
+    if (!r) return '';
+    const pct=v=>(v>=0?'+':'')+(v*100).toFixed(2)+'%';
+    const observed=r.gain3!=null?'3日价格涨幅 '+pct(r.gain3)+'；':'';
+    if (r.state!=='estimate' || r.dev3==null) return '<div class="notice">'+esc(observed+'异动参考待确认：'+(r.reason||'缺对齐数据'))+'</div>';
+    const values=['3日 '+pct(r.dev3)+' / 参考线 '+Math.round(r.line3*100)+'%'];
+    if (r.dev10!=null) values.push('10日 '+pct(r.dev10)+' / 100%');
+    if (r.dev30!=null) values.push('30日 '+pct(r.dev30)+' / 200%');
+    return '<div class="notice">'+(r.provisional?'盘中偏离估算':'偏离估算')+' · '+esc(r.benchmark.benchmarkName)+' · '+esc(r.quoteTime || r.asOf)+'<br>'+esc(values.join('；'))+
+      '<br>'+esc(r.severe?'达到严重异动涨幅参考值，需核公告':r.upperCrossed?'达到3日涨幅参考值，需核公告':r.lowerCrossed?'达到下跌偏离参考值，需核公告':'距3日上涨参考线 '+r.room3.toFixed(2)+' 个百分点')+
+      '<br><small>'+esc(r.caveat)+'</small></div>';
+  }
 
   /* ---------------- 图标 ---------------- */
   const ICON = {
@@ -52,7 +73,7 @@
     if (!x || !x.tail) return base;
     const k = x.tail.kind;
     if (k === '平稳') return base;
-    const label = k === '压盘' ? '主动压盘' : k === '投河' ? '尾盘投河' : '尾盘走强';
+    const label = k === '近线回落' || k === '压盘' ? '近线回落' : k === '投河' ? '尾盘急跌' : '尾盘走强';
     return base.concat([label]);
   }
 
@@ -230,7 +251,7 @@
            并进情绪卡做「证据行」，不再单独占一个提示块。 */
         ((m.zbTails || []).length
           ? '<div class="notice-inline">' + m.zbTails.map(function (t) {
-              return '<b>' + (t.kind === '压盘' ? '主动压盘' : '尾盘投河') + '</b> ' +
+              return '<b>' + (t.kind === '近线回落' || t.kind === '压盘' ? '近线回落' : t.kind === '走强' ? '尾盘走强' : '尾盘急跌') + '</b> ' +
                 esc(t.name) + ' ' + esc(t.text);
             }).join('　') + '</div>'
           : '') +
@@ -247,11 +268,8 @@
       const pcls = pr ? U.pctClass(pr.avgPct) : '';
       const p1 = pr && pr.promotion && pr.promotion[0];
       html += card('高度天花板',
-        pr ? '昨停溢价 ' + U.fmtPct(pr.avgPct) +
-          ' · 中位 ' + (isFinite(pr.median) ? U.fmtPct(pr.median) : '--') +
-          ' · 翻红 ' + (isFinite(pr.redRate) ? Math.round(pr.redRate * 100) + '%' : '--') +
-          (p1 && p1.total ? ' · 1进2 ' + Math.round(p1.rate * 100) + '%（' + p1.promoted + '/' + p1.total + '）' : '') +
-          ' · 样本 ' + pr.count + ' 只' : null, '' +
+        pr ? '昨停 ' + U.fmtPct(pr.avgPct) +
+          (p1 && p1.total ? ' · 1进2 ' + Math.round(p1.rate * 100) + '%' : '') : null, '' +
         '<div class="height-stats">' +
           '<span>今日最高 <b class="' + (em.todayBoard >= 6 ? 'up' : '') + '">' +
             em.todayBoard + ' 板</b></span>' +
@@ -262,15 +280,14 @@
         '<div class="advice-box" style="margin-top:12px' +
           (sup ? ';border-left-color:var(--warn)' : '') + '">' +
           '<b>' + esc(hAdv.title) + '</b> · ' + esc(contextBlocked
-            ? '高度只描述空间；当前核心风险或赚钱效应未通过，短线暂停新增。' : hAdv.text) +
+            ? '当前核心风险或赚钱效应未通过，细则暂停新增' : hAdv.text) +
           (em.wideButFlat
-            ? '<br><b style="color:var(--warn)">普涨但无高度</b>：涨停家数多不代表短线好做，' +
-              '资金分散在低位轮动，接力资金不起来高度就没有空间。'
+            ? '<br><b style="color:var(--warn)">普涨但无高度</b>：资金分散在低位轮动'
             : '') +
         '</div>' +
         (m.anchorRisk ? '<div class="notice-inline' + (m.anchorRisk.level === 'severe' ? ' down' : '') + '"><b>核心风险</b> ' + esc(m.anchorRisk.text) + '</div>' : '') +
         (m.premiumState ? '<div class="notice-inline"><b>赚钱效应</b> ' + esc(m.premiumState.text) +
-          (pr && pr.count ? '；跌≥5% ' + Math.round(pr.down5 * 100) + '% · 覆盖 ' + pr.count + '/' + (pr.expected || '—') : '') + '</div>' : '') +
+          (pr && pr.count ? ' · 跌≥5% ' + Math.round(pr.down5 * 100) + '% · ' + pr.count + '/' + (pr.expected || '—') + ' 只' : '') + '</div>' : '') +
         (m.leader ? leaderButton(m.leader, m.emotion) : '') +
         /* 梯队并进同一张卡：高度判定与梯队本来讲的是同一件事（今天能到几板、现在在几板），
            分成两张卡要多一个标题和 12px 间距，首屏白白长一截 */
@@ -523,52 +540,25 @@
     const ck = (comp && comp.kind) || '伴生龙';   // 旧快照里的 companion 没 kind，按伴生兜底
     const compLine = (comp && comp.name)
       ? ck + ' · ' + comp.name + ' ' + comp.score +
-        (comp.follow ? '（跟随总龙涨停 ' + comp.follow + ' 次' :
-          (comp.pace ? '（启动同期 · 规模 ' + Math.round(comp.pace * 100) + '% 总龙' : '')) +
-          (comp.pace && comp.follow ? ' · 规模 ' + Math.round(comp.pace * 100) + '%' : '') +
-          (comp.others ? '；另有 ' + comp.others + ' 只同共振' : '') +
-          ((comp.follow || comp.pace) ? '）' : '') +
-        (comp.why ? '（' + comp.why + '）' : '')
+        (comp.follow ? '（跟随 ' + comp.follow + ' 次）' :
+          comp.pace ? '（规模 ' + Math.round(comp.pace * 100) + '%）' : '') +
+        (comp.others ? ' · 同共振 ' + comp.others + ' 只' : '') +
+        (comp.why ? ' · ' + String(comp.why).split('（')[0].slice(0, 30) : '')
       : '';
     const siege = l.siege;
     const siegeLine = (siege && siege.name)
-      ? '卡位候选 · ' + siege.name + ' ' + siege.boards + ' 板（当前高度差 ' + siege.gap + ' 板），换手与后续延续待确认'
+      ? '卡位候选 · ' + siege.name + ' ' + siege.boards + ' 板（当前高度差 ' + siege.gap + ' 板）'
       : '';
-    /* 2026-11-28 按 validate-crowd v3 回测修正:「同步兑现」叙事与数据相反——
-       龙头跌≥3%∧大盘涨≥1% 的日子,伴生 +3.34%/胜率 67%(n=90),是接管候选。 */
-    const brokeLine = ((l.currentBoards != null ? l.currentBoards : l.boards || 0) === 0 && comp && comp.kind === '伴生龙')
-      ? '总龙今日未涨停：伴生独立核验自身强弱与承接，身份不代表接管成功或持仓依据' : '';
-    /* 存量抱团期语境(validate-crowd v3):没得选相位的核心跑输市场(超额 −0.25%/日 t=−2.04)
-       ——是相对滞涨资产,人气打开时大概率不崩、只是不跑赢。 */
-    const stockLine = (em && (em.phaseKey === 'freeze' || em.phaseKey === 'thaw' || em.phaseKey === 'trial'))
-      ? '当前按低仓位阶段跟踪；趋势身份不代表即时安全，新增仍须通过核心风险与成交确认' : '';
     const evidenceLine = E.companionEvidence(l.companionEvidence, E.cstDateStr());
     /* 卫冕说明：今天不是最高分却仍是总龙，要让人知道为什么（避免"是不是算错了"） */
     const holdLine = (l.lockHeld && l.heldAgainst)
-      ? '卫冕：' + esc(l.holdWhy || '') + '；今日最高分是 ' +
-        esc(l.heldAgainst.name) + ' ' + l.heldAgainst.score : '';
+      ? '卫冕 · ' + (l.holdWhy || '') + ' · 最高分 ' + l.heldAgainst.name + ' ' + l.heldAgainst.score : '';
     const takeLine = l.tookOver
-      ? '换人：' + esc(l.tookOver.from) + ' 趋势已破（' + esc(l.tookOver.why) + '）' : '';
+      ? '换人 · ' + l.tookOver.from + '（' + String(l.tookOver.why || '趋势已破').split('（')[0] + '）' : '';
     const weakLine = l.weakBasis
       ? '趋势数据不可用，当前按当日人气排序——这不是总龙的正常判定' : '';
     const preLine = l.preopenFix
       ? '盘前按趋势预判；开盘后按实时行情复核' : '';
-    /* 判定口径这行必须能一眼读完：候选只数与决赛圈覆盖率是「这次总龙判定
-       靠不靠谱」的前提。原来单行省略，正好截在「候选 429 只（缺趋势 0）」
-       的尾巴上；现在允许换行，并把「只」这类量词省掉，避免只剩 v3 孤零零一行。
-       2026-11-29 语义修正：旧的「候选 429（缺 407）」把「按设计未进决赛圈」
-       写成「缺数据」，用户读成漏扫全市场。候选本就是漏斗（涨停+强势+近5日），
-       真正要暴露的是决赛圈趋势覆盖率——覆盖不足才代表评选可能漏真龙。 */
-    const verdictLine = l.verdict
-      ? '判定：趋势分 ' + (l.verdict.trendTotal != null ? l.verdict.trendTotal : '—') +
-        ' · 数据 ' + (l.verdict.trendSource === 'bundle' ? '本地快照' :
-          l.verdict.trendSource || '在线') +
-        ' · 候选 ' + l.verdict.cands +
-        ' · 决赛圈 ' + (l.verdict.trendedFinalists != null
-          ? l.verdict.trendedFinalists + '/' + l.verdict.finalists +
-            (l.verdict.covLow ? '（覆盖不足，评选可能漏真龙）' : '')
-          : '—') +
-        ' · v' + l.verdict.ver : '';
     return '<button class="h-leader" data-kline="' + esc(l.code) +
       '" data-name="' + esc(l.name) + '">' +
       '<span class="h-leader-l">总龙</span>' +
@@ -578,16 +568,13 @@
           ((l.boards || 0) > 0 ? ' · ' + l.boards + ' 板' : ' · 今日未涨停') +
           ' · 总龙度 ' + l.leaderScore + '</em></span>' +
         (trendLine ? '<span class="h-leader-trend">' + esc(trendLine) + '</span>' : '') +
-        (stockLine ? '<span class="h-leader-trend h-leader-comp">' + esc(stockLine) + '</span>' : '') +
         (compLine ? '<span class="h-leader-trend h-leader-comp">' + esc(compLine) + '</span>' : '') +
         (siegeLine ? '<span class="h-leader-trend h-leader-comp">' + esc(siegeLine) + '</span>' : '') +
-        (brokeLine ? '<span class="h-leader-trend h-leader-comp">' + esc(brokeLine) + '</span>' : '') +
         (evidenceLine ? '<span class="h-leader-trend h-leader-comp">' + esc(evidenceLine) + '</span>' : '') +
         (holdLine ? '<span class="h-leader-trend h-leader-comp">' + esc(holdLine) + '</span>' : '') +
         (takeLine ? '<span class="h-leader-trend h-leader-comp">' + esc(takeLine) + '</span>' : '') +
         (weakLine ? '<span class="h-leader-trend h-leader-comp">' + esc(weakLine) + '</span>' : '') +
         (preLine ? '<span class="h-leader-trend h-leader-comp">' + esc(preLine) + '</span>' : '') +
-        (verdictLine ? '<span class="h-leader-trend h-leader-comp">' + esc(verdictLine) + '</span>' : '') +
         (l.tail && l.tail.kind !== '平稳'
           ? '<span class="h-leader-trend h-leader-comp">' + esc(l.tail.text) + '</span>' : '') +
       '</span>' +
@@ -663,13 +650,13 @@
     const zt = em.inputs ? em.inputs.zt : 0;
     const zb = em.inputs ? em.inputs.zb : 0;
     if (em.phaseKey === 'freeze' || em.phaseKey === 'thaw') {
-      return '弱势阶段按策略控制新增；核心身份也不能豁免风险与成交条件';
+      return '弱势阶段控制新增，核心也不例外';
     }
     if (zt + zb > 0 && zb / (zt + zb) >= 0.3) {
-      return '分歧行情只切主线核心，等分歧转一致再谈仓位';
+      return '只切主线核心，等分歧转一致';
     }
     if (em.heightSuppressed) {
-      return '高度受限时缩小观察范围，已有持仓仍按止损与风险计划处理';
+      return '缩小观察范围，持仓按止损处理';
     }
     return '';
   }
@@ -686,12 +673,8 @@
 
     const em = st.market && st.market.emotion;
     const leader = st.market && st.market.leader;
-    /* 口径必须说清：这个池排的是「今天最值得打板的涨停票」（接力分），
-       总龙是趋势身份（首页），两者常不是同一只——九阳没涨停时不在池内，
-       榜首自然是当日涨停里的接力首选（如东方海洋），这不是 bug。 */
-    let html = '<div class="notice" style="margin-bottom:10px">' +
-      '<b>口径</b>：本池 = 今日涨停按<b>接力分</b>排序（数字即接力分，打板参考）；' +
-      '总龙是趋势身份，在首页——总龙没涨停时不在本池。</div>';
+    /* 排序口径放在标题栏的副标题里，不再用一整段说明占据首屏。 */
+    let html = '';
 
     if (em && em.heightSuppressed) {
       html += '<div class="focus-warn">' +
@@ -724,8 +707,8 @@
 
     html += '<section class="card"><div class="card-hd"><div class="card-title">涨停池评分</div>' +
       '<div class="card-sub">' + (coreOnly
-        ? '核心 ' + coreList.length + ' 只 · 龙一/中军/龙头'
-        : '候选 ' + ranked.length + ' · 榜外 ' + excluded.length + ' 只') + '</div>' +
+        ? '核心 ' + coreList.length + ' 只'
+        : '按接力分 · ' + ranked.length + ' 只 · 榜外 ' + excluded.length) + '</div>' +
       '<div class="spacer"></div>' +
       '<button class="mini-toggle' + (coreOnly ? ' on' : '') + '" data-corefilter="core">' +
       (coreOnly ? '看全部' : '只看核心') + '</button>' +
@@ -745,36 +728,38 @@
        按钮增量插入(document 级事件委托,插入的行天然可用),不整页重绘。 */
     if (excluded.length) {
       const EXC_WINDOW = 20;
-      const rest = excluded.slice(EXC_WINDOW);
+      /* 展开数量要进状态：只记在 DOM 上，任何一次刷新/切 tab 都会塌回 20 行。 */
+      const limit = Math.max(EXC_WINDOW, Number(st.excludedLimit) || EXC_WINDOW);
+      const rest = excluded.slice(limit);
       html += '<section class="card" style="margin-top:12px"><div class="card-hd">' +
         '<div class="card-title">不建议参与 · 不计排行</div>' +
         '<div class="card-sub">' + excluded.length + ' 只 · 硬否决 / 黑名单 / 高度压制非龙头</div>' +
         '</div><div style="padding:0" id="excludedRows">' +
-        excluded.slice(0, EXC_WINDOW).map((x) => stockRow(x, st, false)).join('') +
+        excluded.slice(0, limit).map((x) => stockRow(x, st, false)).join('') +
         (rest.length
-          ? '<button class="more-btn" data-more="excluded">展开其余 ' + rest.length +
-            ' 只 · 需要时再加载</button>'
+          ? '<button class="more-btn" data-more="excluded" data-offset="' + limit + '">展开其余 ' +
+            rest.length + ' 只 · 需要时再加载</button>'
           : '') +
         '</div></section>';
     }
 
-    html += '<div class="notice" style="margin-top:12px">评分 = 板块地位30 + 连板高度22 + 封单强度16 + ' +
-      '市值适配14 + 换手健康10 + 封板时间8。红色标签为符合「只做龙一/中军」的标的，' +
-      '身份为池内相对位次，形态为观察条件，黄色为策略风险限制；颜色不表示收益概率。</div>';
-    html += '<div class="notice" style="margin-top:8px">优先跟踪主线核心；身份与评分不替代风险、成交和账户额度确认。' + (function () {
-        const hint = coreStrategyHint(em);
-        return hint ? '<br>当前口径：' + esc(hint) : '';
-      })() + '</div>';
+    const hint = coreStrategyHint(em);
+    if (hint) html += '<div class="notice" style="margin-top:12px">当前口径：' + esc(hint) + '</div>';
     return html;
   }
 
   function stockRow(x, st, inRank, pf) {
     const cls = U.pctClass(x.pct);
     const g = 'g' + (x.grade || 'D');
+    const sectors = E.sectorNames(x);
     const execution = E.executionState(Object.assign({}, x, x.executionQuote || {}), {
       stale: !st.market || !!st.market.stale, preopen: !!st.preopen, proof: x.executionProof,
       stopPct: U.store.get('stopPct', 6)
     });
+    const execHint = execution.state === 'locked' && /一字/.test(execution.text)
+      ? '一字，等开板'
+      : execution.state === 'opened-unconfirmed' && /^开板/.test(execution.text)
+        ? '开板，承接待确认' : '';
     const flags = (x.flags || []).map((f) => {
       const veto = /ST|北交所|杂毛|巨换手|反复炸板/.test(f);
       return '<div class="flag' + (veto ? ' veto' : '') + '">' + esc(f) + '</div>';
@@ -788,7 +773,8 @@
           '<div class="stock-name">' + esc(x.name) +
             '<span class="stock-code">' + esc(x.code) + '</span></div>' +
           tagsHtml(tailTags(x)) +
-          (execution.state !== 'confirmed' ? '<div class="execution-hint">' + esc(execution.text) + '</div>' : '') +
+          (sectors.length>1?'<div class="execution-hint">'+esc(x.industry)+' · 关联 '+sectors.length+' 板块</div>':'') +
+          (execHint ? '<div class="execution-hint">' + esc(execHint) + '</div>' : '') +
         '</div>' +
         '<div class="stock-right">' +
           '<div class="stock-price num ' + cls + '">' + x.price.toFixed(2) + '</div>' +
@@ -818,13 +804,8 @@
                 ? YB.engine.hhmm(x.seal.lastReseal) + '（' + x.seal.breaks + ' 次开板）'
                 : '未回封（开板 ' + x.seal.breaks + ' 次）') + '</div></div>'
             : '') +
-          (x.alertRoom && x.alertRoom.dev3 != null
-            ? '<div class="kv-cell"><div class="k">异动空间</div><div class="v">3日 ' +
-              (x.alertRoom.dev3 >= 0 ? '+' : '') + (x.alertRoom.dev3 * 100).toFixed(1) + '% · 距' +
-              Math.round(x.alertRoom.line3 * 100) + '%线 ' + (x.alertRoom.room3 >= 0
-                ? x.alertRoom.room3.toFixed(1) + '%' : '已越线') + '</div></div>'
-            : '') +
         '</div>' +
+        membershipHtml(x) + alertHtml(x.alertRoom) +
         (flags ? '<div class="flag-list">' + flags + '</div>' : '') +
         '<div class="signal' + (inRank === false ? '" style="color:var(--text-3)' : ' buy') + '"><span class="s-name">' +
           (inRank === false ? '排行状态' : '模拟预算') + '</span><span>' +
@@ -992,7 +973,7 @@
       riskBudgetPct: 2, score: 70   // 单笔风险预算：无设置入口，固定 2%
     }) : null;
 
-    let html = pageTop + renderShadow(st);
+    let html = pageTop;
 
     /* 仓位计算器 */
     const rows = E.POSITION_TABLE;
@@ -1006,7 +987,7 @@
       '</div>' +
       (plan ? '<div class="advice-box" style="margin-top:12px">' +
         '<b>' + esc(em.phase) + '</b> · ' + plan.note +
-        '<br>按设定止损价计算的单笔风险预算 ' + plan.singleRisk.toLocaleString('zh-CN') + ' 元；跳空、跌停与费用可能使实际损失更大' +
+        '<br>单笔风险预算 ' + plan.singleRisk.toLocaleString('zh-CN') + ' 元；跳空或跌停可能超出计划' +
         '</div>' : '') +
       '<div style="display:flex;gap:8px;margin-top:12px">' +
         '<button class="btn" style="flex:1" id="btnCapital">改资金</button>' +
@@ -1016,8 +997,8 @@
     html += card('当前录入持仓的风险估算', '按已录入持仓与可用报价', '<div class="kv">' +
       kv('计划止损损失', money(pf.plannedRisk)) + kv('模拟风险余额', money(Math.max(0, capital * .03 - pf.plannedRisk))) +
       kv('同向单次跌停压力', money(pf.stressOneLimit)) + kv('连续三次跌停压力', money(pf.stressThreeLimits)) +
-      '</div><div class="notice">按总资金3%限制新增模拟预算；这不是实盘亏损上限。' +
-      (pf.quoted < pf.count ? '持仓报价未齐，估算待确认。' : '同题材同时下跌、跳空和费用可能放大损失。') + '</div>');
+      '</div><div class="notice">3% 是模拟新增预算，不是实盘亏损上限。' +
+      (pf.quoted < pf.count ? '持仓报价未齐，估算待确认。' : '跳空与费用可能放大损失。') + '</div>');
 
     /* 阶段表 */
     const PHASE_ROWS = [
@@ -1076,51 +1057,6 @@
     return html;
   }
 
-  function renderShadow(st) {
-    if (!YB.shadow) return '';
-    const account = YB.shadow.read(U.store), s = account ? YB.shadow.summary(account) : null;
-    if (!s) return card('影子验证', '独立模拟资金', '<div class="notice">冻结当前规则，记录当时的候选与拒绝原因，' +
-      '用后续报价模拟成交和退出。不会连接券商；需要交易时段保持应用打开，漏看的交易日不补造交易。</div>' +
-      '<button class="btn btn-primary btn-block" data-shadow="start">启动影子验证</button>');
-    const auto = U.store.get('autoRefresh', true), trading = U.isTrading();
-    const state = !s.integrity ? '日志损坏，停止使用' : ({ running: s.stale ? '估值待核对，暂停新增' : !auto ? '自动观察已关闭' :
-      trading ? '按3分钟间隔采样' : '等待下一交易时段', 'rules-changed': '规则变更，已暂停', capacity: '日志已满，请导出' })[s.status] || s.status;
-    // Do not connect through unconfirmed NAV points and suggest an uninterrupted equity curve.
-    const curve = s.integrity ? account.curve || [] : [], values = curve.filter(p => !p.stale).map(p => p.equity);
-    const lo = Math.min.apply(null, values), hi = Math.max.apply(null, values);
-    const points = curve.map((p,i) => p.stale ? null : (8 + (curve.length > 1 ? i / (curve.length - 1) : 0) * 284).toFixed(1) + ',' +
-      (58 - (hi > lo ? (p.equity-lo)/(hi-lo) : .5) * 48).toFixed(1));
-    const lines = points.map(p => p || '|').join(' ').split('|').filter(x => x.trim()).map(x => '<polyline points="'+x.trim()+'" fill="none" stroke="var(--accent)" stroke-width="2"/>').join('');
-    const dots = points.filter(Boolean).length === 1 ? '<circle cx="'+points.filter(Boolean)[0].split(',')[0]+'" cy="'+points.filter(Boolean)[0].split(',')[1]+'" r="2.5" fill="var(--accent)"/>' : '';
-    const chart = values.length ? '<svg viewBox="0 0 300 66" role="img" aria-label="已确认观察净值，缺口不连线" style="width:100%;height:80px">' +
-      lines + dots + '</svg>' : '';
-    const warning = (account.saveFailed ? '日志尚未持久保存，请立即导出；关闭后可能丢失' : '') || (st && st.shadowNotice) ||
-      (s.stale ? '持仓行情或权益待确认，净值和回撤可能低估，不新增仓位' : '模拟成交依赖保守假设，不代表真实成交或已验证盈利');
-    const observedAt = s.lastAt ? new Date(s.lastAt + 8*3600000).toISOString().slice(0,19).replace('T',' ') : '尚无有效观察';
-    const archived = YB.shadow.archives(U.store).slice().reverse();
-    const archiveHtml = archived.length ? '<details style="margin-top:10px"><summary>已归档实验 '+archived.length+' 份</summary>'+archived.map(x =>
-      '<div class="footer-note">'+esc(x.id)+' · 截止持仓 '+x.openPositions+' 只</div><div class="row-actions" style="flex-wrap:wrap">'+
-      '<button class="btn" data-shadow="export" data-shadow-id="'+esc(x.id)+'">下载归档</button>'+
-      '<button class="btn" data-shadow="copy" data-shadow-id="'+esc(x.id)+'">复制归档</button></div>').join('')+'</details>' : '';
-    return card('影子验证', state, '<div class="kv">' + kv(s.stale ? '净值参考（待核对）' : '模拟净值', s.integrity ? money(s.equity) : '待核对') + kv('现金', s.integrity ? money(s.cash) : '待核对') +
-      kv('累计回报', s.stale ? '待核对' : U.fmtPct(s.returnPct)) + kv('已观察最大回撤', s.stale ? '待核对' : s.maxDrawdownPct.toFixed(2)+'%') +
-      kv('计划止损损失', money(s.plannedRisk)) + kv('同向单次跌停压力', money(s.stressOneLimit)) +
-      kv('连续三次跌停压力', money(s.stressThreeLimits)) + kv('累计费用', money(s.fees)) + '</div>' + chart +
-      '<div class="notice">' + esc(warning) + '</div><div class="footer-note">最近有效观察（东八区） '+esc(observedAt)+
-      '。仅应用打开时采样，休市与关闭期间不运行。'+(!auto ? ' 自动刷新已关闭，请在设置开启。' : '')+'</div>'+
-      '<div class="footer-note">观察 ' + s.sessions + ' 个交易日 · 缺口 ' + s.coverageGaps +
-      ' 日 · 拒绝 ' + s.counters.rejected + ' 次 · 模拟买入 ' + s.counters.buys + ' / 卖出 ' + s.counters.sells +
-      ' · 待成交 ' + s.pending + ' · 日志 ' + s.journal + ' 条</div>' +
-      '<div class="row-actions" style="flex-wrap:wrap"><button class="btn" data-shadow="sync">核对最新观察</button>' +
-      '<button class="btn" data-shadow="export">下载完整日志</button><button class="btn" data-shadow="copy">复制JSON</button></div>' +
-      (s.integrity ? '<button class="btn btn-block" data-shadow="restart" style="margin-top:8px">归档并另启实验</button>' : '') + archiveHtml +
-      '<div class="footer-note">规则 ' + esc(s.ruleHash) + ' · 模型 ' + esc(s.modelHash) +
-      '；版本变更自动暂停，不把不同规则的收益拼接。</div>');
-  }
-
-  /* ==========================================================
-   * 通用小件
-   * ========================================================== */
   /** 金额：1.23万 / 4,567 */
   function money(v, sign) {
     const a = Math.abs(v);
@@ -1275,7 +1211,7 @@
         extra.push(x.seal.reseals > 0 ? '回封 ' + YB.engine.hhmm(x.seal.lastReseal) : '未回封');
       }
       if (x.tail && x.tail.kind && x.tail.kind !== '平稳') {
-        extra.push(x.tail.kind === '压盘' ? '主动压盘' : x.tail.kind);
+        extra.push(x.tail.kind === '压盘' ? '近线回落' : x.tail.kind === '投河' ? '尾盘急跌' : x.tail.kind);
       }
       const tags = (x.tags || []).concat(extra).map(function (t) {
         const hot = /总龙|伴生龙|卡位|补涨节点|主线|中军/.test(t);
@@ -1500,8 +1436,7 @@
       '<div class="card" style="margin-top:12px"><div class="card-bd" style="padding:0">' +
         menuRow({ label: '总资金', desc: '仓位占比的分母', value: money(snap.capital), act: 'capital' }) +
       '</div></div>' +
-      '<div class="notice" style="margin-top:12px">持仓只存在本机（localStorage），不上传任何服务器。' +
-      '同一标的多次买入会按加权平均成本自动合并。</div>';
+      '<div class="notice" style="margin-top:12px">本地保存，不上传服务器；同一标的多次买入自动合并成本。</div>';
   }
 
   /** 仓位进度条：填充 = 当前仓位，竖线 = 情绪阶段上限 */
@@ -1698,7 +1633,7 @@
         rs.rs >= 1.05 ? 'up' : rs.rs <= 0.95 ? 'down' : '') +
       cell('量能倍数', vv.r60 == null ? '—' : f(vv.r60, 1) + 'x',
         vv.r60 > 1.8 ? 'warnc' : '') +
-      (a.sector ? cell('板块地位', esc(a.sector.name) + ' ' + a.sector.rank + '/' + a.sector.total)
+      ((a.sectorMemberships || []).length>1 ? a.sectorMemberships.map(s=>cell('板块位次',esc(s.name)+' '+s.rank+'/'+s.total)).join('') : a.sector ? cell('板块地位', esc(a.sector.name) + ' ' + a.sector.rank + '/' + a.sector.total)
         : cell('集中度', c && c.concentration != null ? f(c.concentration, 1) + '%' : '—'))
     });
 
@@ -1768,7 +1703,7 @@
 
     return head +
       pxRow(q, price, pct, cls, k, mode) +
-      (A ? decisionBar(A, k) : '') +
+      (A ? decisionBar(A, k) + membershipHtml(A) : '') +
       chartSwitch(mode, k.chartPending) +
       '<div class="chart-box' + (mode === 'minute' ? ' is-minute' : '') +
         (k.chartPending ? ' is-switching' : '') +
@@ -1831,7 +1766,7 @@
         '</button>';
     }).join('');
     return {
-      html: '<div class="bar-list">' + rows + '</div>',
+      html: '<div class="bar-list">' + rows + '</div>' + (ordered.length > 1 ? '<div class="footer-note">家数不可相加</div>' : ''),
       count: ordered.length,
       hasMain: ordered.some(isMain)
     };
@@ -1848,8 +1783,7 @@
         '<div>今日暂无板块数据</div></div></div></div>';
     }
     html += '<section class="card">' + sec.html + '</section>' +
-      '<div class="notice" style="margin-top:12px">金色板块为主线题材' +
-      '（批量涨停·中军·题材连续上榜·指数共振·老龙异动·溢价验证，命中 3 个特征以上）。</div>';
+      '<div class="notice" style="margin-top:12px">金色 = 主线题材（命中 3 个特征以上）。</div>';
     return html;
   }
 
@@ -1894,7 +1828,7 @@
     const sub = st.stack && st.stack[st.stack.length - 1];
     const name = sub && sub.key;
     const pool = (st.short && st.short.list) || [];
-    const d = name ? YB.engine.sectorDetail(name, pool, st.hotList || []) : null;
+    const d = name ? YB.engine.sectorDetail(name, pool, st.hotBridged || st.hotList || []) : null;
 
     if (!d) {
       const loading = !st.short;
@@ -1965,334 +1899,55 @@
   }
 
   function renderSettings(st) {
-
-    const theme = U.Theme.get();
-
-    const ver = YB.update ? YB.update.current() : { name: '—', code: 0 };
-
-    /* 更新项右侧只在有结论时给字：没检查过就不占位，避免一屏都是状态词 */
-    const ust = YB.update ? YB.update.state : null;
-    let upValue = '';
-    if (YB.update) {
-      const sm = YB.update.summary();
-      if (ust && ust.checking) upValue = '检查中';
-      else if (sm.hasUpdate) upValue = 'v' + sm.latest.versionName;
-      else if (ust && ust.error) upValue = '失败';
-      else if (sm.latest) upValue = '已最新';
-    }
-
-    const health = YB.net.health;
-
-    const refreshSec = U.store.get('refreshSec', 30);
-
-    const hist = U.store.get('hist', {}) || {};
-
-    const histCount = Object.keys(hist).length;
-
-
-
-    // 数据源健康摘要，只给一个词，详情进二级页看
-
-    const t = health.tencent, e = health.eastmoney;
-
-    const isBad = (h) => h && h.fail > h.ok;
-
-    let srcValue = '未使用';
-
-    if (t || e) srcValue = (isBad(t) || isBad(e)) ? '有源异常' : '正常';
-
-
-
-    let html = '';
-
-
-
-    /* 2026-11-28:动画档位(低/中/高)已移除——中/高档的逐项入场 stagger 最高
-       叠 360ms 延迟,是「切页卡」观感的直接来源;现在只有一档最流畅的行为 */
-    html += card('外观', null, '' +
-      '<div class="radio-group">' +
-        ['auto', 'light', 'dark'].map((k) =>
-          '<button data-theme-pref="' + k + '" class="' + (theme === k ? 'on' : '') + '">' +
-          ({ auto: '跟随系统', light: '亮色', dark: '暗色' })[k] + '</button>').join('') +
-      '</div>', { tight: true });
-
-
-
-    html += '<section class="card" style="padding:0">' +
-
-      menuRow({
-
-        label: '风控与纪律', desc: '仓位刻度 · 执行清单 · 黑名单',
-
-        value: '纪律', nav: 'risk'
-
-      }) +
-
-      menuRow({
-
-        label: '行情与数据源', desc: '腾讯行情 · 东财涨停池 · 同花顺兜底',
-
-        value: srcValue, nav: 'datasource'
-
-      }) +
-
-      menuRow({
-
-        label: '高级', desc: '刷新 · 缓存 · 本地数据',
-
-        value: refreshSec + ' 秒', nav: 'advanced'
-
-      }) +
-
-      menuRow({
-
-        label: '软件更新', desc: '从 GitHub 拉取新版本',
-
-        value: upValue, nav: 'update'
-
-      }) +
-
-      menuRow({
-
-        label: '关于', desc: '模型说明与免责声明',
-
-        value: 'v' + ver.name, nav: 'about'
-
-      }) +
-
-      '</section>';
-
-    html += '<div class="footer-note">野人量化 v' + esc(ver.name) + '</div>';
-
+    const ver=YB.update?YB.update.current():{name:'—'};
+    let html=card('本机数据','导出后可直接在电脑分析',
+      '<button class="btn btn-primary btn-block" data-export-analysis>导出电脑分析包</button>'+
+      '<div class="footer-note" style="padding-top:8px">CSV表格 · 原始JSON · 模拟实验日志</div>');
+    html+='<section class="card" style="padding:0">'+
+      menuRow({label:'导出与备份',desc:'查看数据范围、备份或恢复',nav:'data'})+
+      menuRow({label:'风控与纪律',desc:'仓位、止损与执行清单',nav:'risk'})+
+      menuRow({label:'设置',desc:'资金、费率、自动刷新与外观',nav:'advanced'})+
+      menuRow({label:'软件更新',value:'v'+ver.name,nav:'update'})+
+      menuRow({label:'关于',desc:'模型与使用说明',nav:'about'})+'</section>';
     return html;
-
   }
-
   function renderSettingsSub(st) {
-    const sub = st.stack && st.stack[st.stack.length - 1];
-    if (!sub) return renderSettings(st);
-    if (sub.name === 'risk') return renderRisk(st);
-    if (sub.name === 'sectors') return renderSectorList(st);
-    if (sub.name === 'datasource') return renderDataSourcePage(st);   // 2026-11-28:删掉重复的无参分支(它把 st 丢了)
-    if (sub.name === 'advanced') return renderAdvancedPage();
-    if (sub.name === 'about') return renderAboutPage();
-    if (sub.name === 'update') return renderUpdatePage();
+    const sub=st.stack&&st.stack[st.stack.length-1];
+    if(!sub)return renderSettings(st);
+    if(sub.name==='risk')return renderRisk(st);
+    if(sub.name==='sectors')return renderSectorList(st);
+    if(sub.name==='data'||sub.name==='datasource')return renderDataPage(st);
+    if(sub.name==='advanced')return renderAdvancedPage();
+    if(sub.name==='about')return renderAboutPage();
+    if(sub.name==='update')return renderUpdatePage();
     return renderSettings(st);
   }
-
-  function renderDataSourcePage(st) {
-    st = st || {};
-    const health = YB.net.health;
-    const pref = U.store.get('sourcePref', 'auto');
-
-    const rows = [
-      { k: 'tencent', n: '腾讯行情', d: 'qt.gtimg.cn · 主数据源，无频率限制' },
-      { k: 'eastmoney', n: '东方财富', d: 'push2ex · 涨停池、跌停池、炸板池、涨跌分布' },
-      { k: 'ths', n: '同花顺', d: 'data.10jqka.com.cn · 涨停池兜底 + 概念题材（板块榜口径）+ 炸板池兜底' },
-      { k: 'sina', n: '新浪财经', d: 'hq.sinajs.cn · 备用行情' }
-    ].map((s) => {
-      const h = health[s.k];
-      const ok = h && h.ok > 0;
-      const br = YB.net.breakerState ? YB.net.breakerState(s.k) : { open: false, leftMs: 0 };
-      const bad = br.open || (h && h.fail > 0 && (!h.ok || h.fail > h.ok));
-      /* 没记录不等于不可用：主源正常时兜底源根本不会被调用，说清楚比打个「未使用」强 */
-      const label = br.open
-        ? '熔断冷却 ' + Math.ceil(br.leftMs / 1000) + 's'
-        : (!h ? (s.k === 'ths' ? '待命（主源正常时不动用）' : '未触发')
-          : (h.ok + ' 成功 / ' + h.fail + ' 失败'));
-      return '<div class="switch-row"><div class="switch-label">' + s.n +
-        '<div class="switch-desc">' + s.d + '</div></div>' +
-        '<span class="src-badge"><span class="dot' + (bad ? ' bad' : ok ? '' : ' warnc') + '"></span>' +
-        label + '</span></div>';
-    }).join('');
-
-    let html = pageHead('行情与数据源', '东财限流严重，行情默认走腾讯');
-
-    html += card('各源状态', null, rows, { tight: true });
-
-    const ths = health['ths'];
-    const m = (st && st.market) || {};
-    const cmode = m.conceptMode;
-    const ci = YB.net.cacheInfo ? YB.net.cacheInfo() : null;
-    if (ci) {
-      html += card('内存缓存', null,
-        '<div class="kv" style="grid-template-columns:repeat(3,1fr)">' +
-          kv('条目', ci.entries + ' 个') +
-          kv('命中', ci.hit + ' 次') +
-          kv('命中率', ci.hitRate == null ? '—' : Math.round(ci.hitRate * 100) + '%') +
-        '</div>' +
-        '<div class="notice" style="margin-top:12px">进程内缓存，关掉 App 即失效；' +
-        '硬刷新/切换数据源时会整表清空。命中率高说明多数请求没真的走网络。</div>' +
-        (function () {
-          const q = U.store.quota ? U.store.quota() : null;
-          if (!q) return '';
-          if (q.pending > 0) {
-            return '<div class="notice" style="margin-top:8px"><b>本地存储写入失败</b>：' +
-              '本次更改仅保存在当前会话，关闭应用后可能丢失。请先记录持仓与设置，再释放设备存储空间。</div>';
-          }
-          if (q.freed) {
-            return '<div class="notice" style="margin-top:8px">曾因配额满淘汰过旧的涨停池缓存' +
-              '（只动 yb.pool.*，持仓与设置不受影响）。</div>';
-          }
-          return '';
-        })(),
-        { tight: true });
-    }
-
-    html += card('当前口径', null,
-      '<div class="kv" style="grid-template-columns:repeat(3,1fr)">' +
-        kv('行情', (st.market && st.market.quoteSrc === 'eastmoney')
-          ? '东财（腾讯异常）'
-          : (st.market && st.market.quoteSrc === 'sina' ? '新浪' : (pref === 'sina' ? '新浪优先' : '腾讯'))) +
-        kv('涨停池', m.degraded ? '同花顺（东财被限）' : '东财') +
-        kv('板块归类', cmode ? '同花顺概念' : '东财行业') +
-      '</div>' +
-      (m.xcheck
-        ? '<div class="notice" style="margin-top:10px' +
-          (m.xcheck.flag ? ';color:var(--warn)' : '') + '">' +
-          '<b>家数对账</b>：' + esc(m.xcheck.text) +
-          (m.xcheck.flag
-            ? '——两源覆盖范围差得超过容忍度（' + m.xcheck.tol +
-              ' 只），当前按主源展示；若主源数字偏低，可能是它漏票了。'
-            : '，在容忍度（' + m.xcheck.tol + ' 只）内。') +
-          '</div>'
-        : '') +
-      '<div class="notice" style="margin-top:12px">' +
-        (cmode
-          ? '板块榜按同花顺概念归类（如「机器人概念 67 只」），题材连续上榜天数来自概念接口。'
-          : '概念接口还没取到，板块榜暂按东财行业归类（机器人会被拆成通用设备/专用设备等多行）。' +
-            '同花顺概念是主口径：迟到会在到达后自动补挂并重算板块榜，只有接口真失败才停留在此口径。') +
-      '</div>' +
-      (m.conceptStats
-        ? '<div class="notice" style="margin-top:10px">题材管线自测：概念覆盖 ' +
-          Math.round((m.conceptStats.coverage || 0) * 100) + '% 涨停股' +
-          (m.conceptStats.budgetMiss && m.conceptStats.lateMs
-            ? '，首屏预算未赶上，迟到 ' + (m.conceptStats.lateMs / 1000).toFixed(1) + 's 已补挂'
-            : m.conceptStats.budgetMiss
-              ? (Date.now() - (m.conceptStats.at || 0) > 45000 && !cmode
-                ? '，首屏预算未赶上，同花顺未返回，已按东财行业出图'
-                : '，首屏预算未赶上，等待补挂…')
-              : '') +
-          '。覆盖低 = 概念接口成分没接上的票仍在东财行业里。</div>'
-        : ''), { tight: true });
-
-    html += card('优先级', null,
-      '<div class="radio-group">' +
-        [['auto', '自动容灾'], ['tencent', '只用腾讯'], ['sina', '新浪优先']].map((k) =>
-          '<button data-srcpref="' + k[0] + '" class="' + (pref === k[0] ? 'on' : '') + '">' +
-          k[1] + '</button>').join('') +
-      '</div>' +
-      '<div class="notice" style="margin-top:12px">纯前端 JSONP 直连，没有中转服务器。' +
-      '「自动容灾」会按腾讯 → 新浪的顺序依次尝试。东财同时最多 3 个请求在飞、' +
-      '发起间隔 ≥150ms，连败 3 次进 60 秒熔断，期间直接走同花顺兜底。</div>', { tight: true });
-
+  function renderDataPage(st) {
+    const days=YB.ledger?YB.ledger.dates().length:0;
+    let html=pageHead('导出与备份','本机生成，选择位置保存');
+    html+=card('电脑分析包','ZIP · 解压即可用',
+      '<div class="notice">持仓、交割单、自选、每日判断与行情缓存分表导出。保留原始JSON和字段说明。</div>'+
+      '<button class="btn btn-primary btn-block" style="margin-top:10px" data-export-analysis>导出电脑分析包</button>'+
+      '<div class="footer-note" style="padding-top:8px">持仓 '+YB.pf.list().length+' 只 · 交割 '+YB.pf.closedList().length+' 笔 · 判定记录 '+days+' 天</div>');
+    html+=card('备份与恢复','换设备或重装前使用',
+      '<div class="pos-actions"><button class="btn" data-backup="export">保存备份</button><button class="btn" data-backup="import">恢复备份</button></div>');
+    html+='<details class="card"><summary style="padding:14px">维护</summary><div class="card-bd">'+
+      '<button class="btn btn-block" data-act="clearcache">清理行情缓存</button>'+
+      '<button class="btn btn-block danger-outline" data-act="resetall" style="margin-top:10px">重置本机数据</button></div></details>';
     return html;
   }
-
   function renderAdvancedPage() {
-    const autoRefresh = U.store.get('autoRefresh', true);
-    const refreshSec = U.store.get('refreshSec', 30);
-    const hist = U.store.get('hist', {}) || {};
-    const histCount = Object.keys(hist).length;
-    const posCount = YB.pf.list().length;
-    const closedCount = YB.pf.closedList().length;
-
-    let html = pageHead('高级', '刷新频率与本地数据');
-    html+=card('备份与恢复','个人数据保存在本机',
-      '<div class="notice">导出持仓、交割单、自选、设置和验证记录，可用口令加密。恢复前先校验并预览数量；行情缓存不进入备份。</div>'+
-      '<div class="pos-actions" style="margin-top:10px"><button class="btn" data-backup="export">导出全部数据</button>'+
-      '<button class="btn" data-backup="import">恢复备份</button></div>');
-    if(U.errors.length)html+=card('本会话异常',U.errors.length+'条',U.errors.map(x=>'<div class="notice">'+esc(x.where+'：'+x.message)+'</div>').join(''));
-
-    /* 费率：保本价与净盈亏都依赖它，选错档位会差很多 */
-    const rate = YB.pf.feeRate();
-    const presets = Object.keys(YB.pf.FEE_PRESETS).map(function (k) {
-      const p = YB.pf.FEE_PRESETS[k];
-      return '<button class="radio' + (rate.key === k ? ' on' : '') +
-        '" data-feerate="' + k + '">' + p.name + '</button>';
-    }).join('');
-    const demo = YB.pf.feeBreakdown(2094, 2099, rate);
-    html += card('交易费率', '保本价与净盈亏按此计算',
-      '<div class="radio-group">' + presets + '</div>' +
-      '<div class="notice" style="margin-top:10px">以「20.94 买 100 股、20.99 卖」为例：' +
-      '毛利 +5.00 元，费用 ' + demo.total.toFixed(2) + ' 元' +
-      '（佣金 ' + demo.buyCommission.toFixed(2) + ' + ' + demo.sellCommission.toFixed(2) +
-      '、印花税 ' + demo.stampTax.toFixed(2) + '、过户费 ' + demo.transfer.toFixed(2) +
-      '），净盈亏 ' + ((2099 - 2094) - demo.total).toFixed(2) + ' 元。' +
-      '小仓位最怕最低佣金——100 股的往返成本可能比毛利还高。</div>',
-      { tight: true });
-
-    /* 入口数据校验：上游改字段/吐脏数据时有迹可循（Codex 式明确告知） */
-    const sch = YB.src.schemaStat ? YB.src.schemaStat() : null;
-    if (sch) {
-      html += card('入口数据校验', sch.fails ? sch.fails + ' 次失败' : '0 次失败',
-        sch.fails
-          ? '<div class="notice" style="color:var(--warn)">最近一次：<b>' + esc(sch.last) + '</b>。' +
-            '解析层发现上游数据缺字段/类型不对——已按保底值继续，但该源的字段契约可能变了。</div>'
-          : '<div class="notice">本会话尚未检测到入口异常；这不代表所有源字段完整或行情实时。</div>',
-        { tight: true });
-    }
-
-    /* 判定账本：这个系统以前只留"最后一份快照"，改完参数无法回答"比改之前好在哪" */
-    const lgrDays = YB.ledger ? YB.ledger.dates().length : 0;
-    const lgrLast = lgrDays ? YB.ledger.dates()[lgrDays - 1] : '';
-    html += card('判定账本', lgrDays + ' 个交易日',
-      '<div class="notice">每天落一份「系统当时的结论」：总龙与是否卫冕、伴生/卡位、' +
-      '涨停池前 10 的板数与标签、情绪相位与晋级。约 6KB/天，保留 250 个交易日。' +
-      '用途是日后对账，而不是只靠记忆判断「当时判得对不对」。</div>' +
-      '<div class="pos-actions" style="margin-top:10px">' +
-        '<button class="btn" data-ledger-copy="latest"' + (lgrDays ? '' : ' disabled') + '>' +
-          (lgrDays ? '复制最近一日（' + esc(lgrLast) + '）' : '暂无记录') + '</button>' +
-      '</div>', { tight: true });
-
-    html += card('行情刷新', null, '' +
-      '<div class="switch-row"><div class="switch-label">盘中自动刷新' +
-        '<div class="switch-desc">交易时段按间隔刷新；15:00 收盘后补拉一次最终数据，然后停止</div></div>' +
-        '<button class="btn" data-toggle="autoRefresh" style="padding:6px 12px;font-size:12px">' +
-        (autoRefresh ? '已开启' : '已关闭') + '</button></div>' +
-      '<div class="switch-row" style="border-bottom:0"><div class="switch-label">刷新间隔' +
-        '<div class="switch-desc">越短越费流量，30 秒已足够</div></div></div>' +
-      '<div class="radio-group">' +
-        [15, 30, 60, 120].map((s) =>
-          '<button data-refresh-sec="' + s + '" class="' + (refreshSec === s ? 'on' : '') + '">' +
-          s + '秒</button>').join('') +
-      '</div>', { tight: true });
-
-    /* 更新通道：内置源全指向 GitHub，国内时通时不通。
-       填一个静态目录（对象存储 / Gitee raw / 自建 Nginx）就能换一条路，不用重打包。 */
-    const ub = (YB.update && YB.update.base) ? YB.update.base() : '';
-    html += card('更新通道', ub ? '自定义' : '内置（GitHub 系列）',
-      '<div class="notice">填一个 HTTPS 目录，里面放 <b>update.js</b>、<b>update.json</b>、' +
-      '<b>yeren-quant.apk</b> 三个文件（<code>tools/make_dist.py --selfhost</code> 生成）。' +
-      '留空则用内置的 GitHub / jsDelivr / ghproxy 多源。改完回「软件更新」重新检查即可。</div>' +
-      '<input class="input" id="fUpdateBase" inputmode="url" autocomplete="off" ' +
-        'placeholder="https://example.com/yeren/" value="' + esc(ub) + '">' +
-      '<div class="pos-actions" style="margin-top:8px">' +
-        '<button class="btn" data-act="saveubase">保存</button>' +
-        '<button class="btn" data-act="clearubase">恢复默认</button>' +
-      '</div>', { tight: true });
-
-    html += '<section class="card" style="padding:0">' +
-      '<div class="card-hd" style="padding-bottom:10px"><div class="card-title">本地数据</div></div>' +
-      menuRow({
-        label: '行情缓存', desc: 'K线 / 涨停池的临时缓存，清了会重新拉',
-        value: '清空', act: 'clearcache'
-      }) +
-      menuRow({
-        label: '复盘记录', desc: '每日情绪快照，用于回看周期',
-        value: histCount + ' 天', act: 'clearhist'
-      }) +
-      menuRow({
-        label: '持仓与交割单', desc: '当前 ' + posCount + ' 只 / ' + closedCount + ' 笔已清仓',
-        value: '清空', act: 'clearpos'
-      }) +
-      '<div class="notice" style="margin:12px 14px 14px">以上数据全部保存在本机浏览器，' +
-      '不会上传。卸载应用或清除应用数据会一并丢失。</div>' +
-      '</section>';
-
-    html += '<button class="btn btn-block danger-outline" data-act="resetall" style="margin-top:4px">' +
-      '重置全部设置与数据</button>';
-
+    const capital=U.store.get('capital',100000),stop=U.store.get('stopPct',6),rate=YB.pf.feeRate(),theme=U.Theme.get();
+    let html=pageHead('设置','常用设置');
+    html+='<section class="card" style="padding:0">'+
+      menuRow({label:'总资金',value:money(capital),act:'capital'})+
+      menuRow({label:'计划止损',value:stop+'%',act:'stop'})+
+      '<div class="switch-row" style="padding:12px 14px"><div class="switch-label">自动刷新<div class="switch-desc">盘中每30秒更新</div></div>'+
+      '<button class="btn" data-toggle="autoRefresh">'+(U.store.get('autoRefresh',true)?'已开启':'已关闭')+'</button></div></section>';
+    html+=card('交易费率',null,'<div class="radio-group">'+Object.keys(YB.pf.FEE_PRESETS).map(k=>
+      '<button data-feerate="'+k+'" class="'+(rate.key===k?'on':'')+'">'+esc(YB.pf.FEE_PRESETS[k].name)+'</button>').join('')+'</div>',{tight:true});
+    html+=card('外观',null,'<div class="radio-group">'+['auto','light','dark'].map(k=>
+      '<button data-theme-pref="'+k+'" class="'+(theme===k?'on':'')+'">'+({auto:'跟随系统',light:'亮色',dark:'暗色'})[k]+'</button>').join('')+'</div>',{tight:true});
     return html;
   }
 
@@ -2419,8 +2074,8 @@
 
   YB.ui = {
     ICON, card, toast, money, pageHead, menuRow,
-    renderMarket, renderPicks, renderPortfolio, renderRisk, renderShadow, renderKline,
+    renderMarket, renderPicks, renderPortfolio, renderRisk, renderKline,
     renderSector, renderLadderPage, excludedRestHtml,
-    renderSettings, renderSettingsSub, renderDataSourcePage
+    renderSettings, renderSettingsSub, renderDataPage
   };
 })(window.YB);

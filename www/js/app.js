@@ -4,7 +4,7 @@
  * ============================================================ */
 (function (YB) {
   'use strict';
-  if(YB.require)YB.require("app",["util","net","src","engine","pf","kline","ui","update","ledger","shadow","backup"]);
+  if(YB.require)YB.require("app",["util","net","src","engine","pf","kline","ui","update","ledger","backup","exporter"]);
 
   const U = YB.util, S = YB.src, E = YB.engine, UI = YB.ui;
   const { $, $$ } = U;
@@ -30,8 +30,8 @@
   const NAV_TITLES = {
     risk: '风控与纪律',
     sectors: '题材榜',
-    datasource: '行情与数据源',
-    advanced: '高级',
+    advanced: '设置',
+    data: '导出与备份',
     update: '软件更新',
     about: '关于'
   };
@@ -52,10 +52,10 @@
     short: null,
     ztPool: null,          // 原始涨停池（重算评分时用）
     hotList: null,         // 当日强势股（板块页补全未涨停成员）
-    hotBridged: null,      // 口径桥映射后的强势股副本（推理层专用，R-D0-08）
+    hotBridged: null,      // 按逐代码证据关联后的强势股副本
     conceptBlocks: [],     // 整体概念涨幅；stock_list不是全体成分，不能冒充上涨占比
     conceptBridge: null,   // 东财行业 → 同花顺概念 映射表
-    conceptNested: null,   // 母题嵌套表 {子概念: 母题}（block_top 成分算出）
+    conceptNested: null,   // 兼容旧状态；样本重合不再推断母子分类
     industryMemo: null,    // code → 板块归属 memo（off-pool 候选用，R-D0-08）
     swing: null,
     swingScanning: false,
@@ -131,7 +131,12 @@
    *   ③ 强势股榜：只影响龙头，用上次缓存兜底，后台刷新后补一次渲染
    * ------------------------------------------------------- */
   async function loadMarket(force) {
-    if (st.loading) return;
+    if (st.loading) {
+      /* 强制刷新不能因为上一轮在飞就被吞掉（恢复备份后的强制刷新依赖它），
+         合并成一次待执行即可，等本轮 finally 释放 loading 后重跑。 */
+      if (force) st.marketReload = true;
+      return;
+    }
     if (!force && st.market && Date.now() - st.lastMarketLoad < 15000) return;
     st.loading = true;
     const current=state.begin('market');
@@ -139,6 +144,25 @@
 
     try {
       captureRiskAnchors();
+      /* 盘前/集合竞价守卫（2026-11-27）：有的源在这个时段会把昨日池
+         原样返回（涨停价、昨收全齐）——拿它跑全流程，等于把昨天当今天。
+         这个时段一律按盘前处理：保留旧盘面 + 弱身份翻正。
+         必须在发起昨日池/概念请求之前判断：集合竞价期间 isTrading() 为真，
+         否则每秒的自动刷新会不断启动随后被丢弃的请求。 */
+      const preState = U.marketState();
+      if (preState === 'pre' || preState === 'auction') {
+        st.preopen = true;
+        st.lastMarketLoad = Date.now();   // 盘前不做 30s 级重试，交给开盘后的正常刷新
+        if (st.market) st.market.anchorRisk = { level: 'unknown', anchors: [], affected: [],
+          text: '盘前核心风险待报价确认', globalPause: false };
+        st.marketLoadError = false;
+        if (!st.short || !st.short.list.length) {
+          st.short = { list: [], sectors: [], heightCap: 0, leader: null, focusOnly: false };
+        }
+        fixWeakLeader().catch(function () {});
+        return;   // finally 会 render
+      }
+
       const prevDay = U.prevTradingDay(1);
       const prev2Day = U.prevTradingDay(2);
 
@@ -148,8 +172,8 @@
         .then(function (prev) {
           if (!prev || !prev.length) return { prev: [], quotes: {} };
           return S.quotes(prev.map(function (x) { return x.code; }))
-            .then(function (q) { return { prev: prev, quotes: q }; })
-            .catch(function () { return { prev: prev, quotes: {} }; });
+            .then(function (q) { return { prev: prev.map(x=>Object.assign({},x)), quotes: q }; })
+            .catch(function () { return { prev: prev.map(x=>Object.assign({},x)), quotes: {} }; });
         })
         .catch(function () { return { prev: [], quotes: {} }; });
 
@@ -176,22 +200,7 @@
         ? Promise.all([S.thsBlocks(), S.thsBlocks(prevDay)]).catch(function () { return null; })
         : Promise.resolve(null);
 
-      /* 盘前/集合竞价守卫（2026-11-27）：有的源在这个时段会把昨日池
-         原样返回（涨停价、昨收全齐）——拿它跑全流程，等于把昨天当今天。
-         这个时段一律按盘前处理：保留旧盘面 + 弱身份翻正。 */
-
-      const preState = U.marketState();
-      if (preState === 'pre' || preState === 'auction') {
-          st.preopen = true;
-        if (st.market) st.market.anchorRisk = { level: 'unknown', anchors: [], affected: [],
-          text: '盘前核心风险待报价确认', globalPause: false };
-        st.marketLoadError = false;
-        if (!st.short || !st.short.list.length) {
-          st.short = { list: [], sectors: [], heightCap: 0, leader: null, focusOnly: false };
-        }
-        fixWeakLeader().catch(function () {});
-        return;   // finally 会 render
-      }
+      /* 盘前/集合竞价守卫已提前到请求发出之前，见函数开头。 */
 
       // 量能趋势（日线有磁盘缓存，通常毫秒级）
       const volP = computeMarketVolume().catch(function () { return null; });
@@ -199,7 +208,7 @@
       const [indexes, ztPool, dtPool, zbPool, breadth, prevInfo, prev2Info, volStat] =
         await Promise.all([
           S.indexQuotes().catch(function () { return []; }),
-          S.limitUpPool().catch(function () { return []; }),
+          S.limitUpPool().then(p=>p.map(x=>Object.assign({},x))).catch(function () { return []; }),
           S.limitDownPool().catch(function () { return []; }),
           S.brokenPool().catch(function () { return []; }),
           S.zdfenbu().catch(function () { return { up: 0, down: 0, flat: 0 }; }),
@@ -208,6 +217,7 @@
           volP
         ]);
 
+      if(!current())return;
       perfMark('core');
       /* 昨日涨停池的行情陈旧检测：周末/节假日/盘前，腾讯返回的是
          「涨停当天」的收盘快照，昨池成员全部 ≈ +10%——用它算出来的
@@ -234,12 +244,16 @@
         premium = E.premiumStats(prevRows, { asOf: E.cstDateStr(), expected: prevInfo.prev.length,
           poolComplete: !prevInfo.prev.some(function (x) { return x.poolComplete === false; }) });
       } else if (prev2Info && prev2Info.prev.length) {
-        const rows2 = prev2Info.prev.map(function (x) { return prev2Info.quotes[x.code]; })
-          .filter(Boolean);
+        const rows2 = prev2Info.prev.map(function (x) {
+          const q2 = prev2Info.quotes[x.code];
+          /* 报价行本身没有 boards，不补的话分档统计会把整池都算成首板。 */
+          return q2 ? Object.assign({ boards: x.boards || 1 }, q2) : null;
+        }).filter(Boolean);
         const valid2 = rows2.length >= 5 &&
           rows2.filter(function (r) { return r.pct >= 8.5; }).length / rows2.length < 0.85;
         if (valid2) {
-          premium = E.premiumStats(rows2);
+          premium = E.premiumStats(rows2, { asOf: E.cstDateStr(), expected: prev2Info.prev.length,
+            poolComplete: !prev2Info.prev.some(function (x) { return x.poolComplete === false; }) });
           if (premium) premium.weekend = true;
         }
       }
@@ -316,8 +330,7 @@
         height5: height5
       };
 
-      /* 题材归属：一只票可能同时属于多个概念（机器人概念 67 / 人形机器人 51 /
-         新能源汽车 50），按「成分最大的板块」归一个，避免同一只票在榜上出现两次。 */
+      /* 保留逐代码命中的全部概念；主展示稳定，板块内去重。 */
       let conceptHit = 0;
       let conceptLanded = false;    // 概念是否赶上了首屏预算（自测用）
       try {
@@ -331,29 +344,22 @@
         const sticky = stickyMap();
         let bks = await raceTimeout(bkP, 800, null);
         if (!bks) bks = await raceTimeout(bkP, 1700, null);
+        if(!current())return;
         if (bks && bks[0]) {
           st.conceptBlocks = bks[0].map(function (b) { return Object.assign({}, b, { stale: !!bks[0].stale }); });
           conceptLanded = true;
           conceptHit += assignConcepts(ztPool, bks[0], sticky);
-          /* 昨日池也按当日粘滞归属——同一只票全天同一概念,主线/溢价特征才连贯 */
-          assignConcepts(prevInfo.prev, bks[1], sticky);
-          /* 母题嵌套（机器人概念 ⊇ 人形机器人）：从今日成分算，主线判定用。
-             必须在 saveSticky 之前——嵌套随粘滞一起落盘 */
+          /* 昨日归属只取昨日源，不让今日分类回写历史。 */
+          assignConcepts(prevInfo.prev, bks[1], {}, prevDay);
+          /* 样本重合不产生母子分类。 */
           st.conceptNested = nestedFromBlocks(bks[0]);
           saveSticky(sticky);
         } else if (Object.keys(sticky).length) {
           /* 2026-11-28 修复(「题材榜单一直在变」的口径来回切):概念接口本次超时,
              但当日已拿到过概念归属 → 用当日粘滞归属,不再退回东财行业口径。
              旧行为:这次退行业、下次概念回来又切题材,板块榜整块跳变 */
-          ztPool.forEach(function (x) {
-            const k = sticky[x.code];
-            if (k) {
-              if (!x.hybk) x.hybk = x.industry;
-              x.industry = k.name;
-              x.conceptDays = k.days;
-              conceptHit++;
-            }
-          });
+          conceptHit += restoreConcepts(ztPool, sticky);
+          st.conceptNested = {};
         }
       } catch (e) { /* 走行业口径 */ }
 
@@ -371,31 +377,6 @@
          bkP 继续在后台跑；一旦到达立即把今日/昨日池补挂题材、重算主线与
          板块榜，不等下一次 30s 刷新。东财行业仅在同花顺真失败（报错/空）时
          才是终态口径。 */
-      if (bkP && typeof bkP.then === 'function') {
-        bkP.then(function (bks2) {
-          if (!bks2 || !bks2[0]) return;
-          if (!st.market || st.market.conceptMode) return;   // 首屏已赶上，无需补
-          if (!st.ztPool || !st.ztPool.length) return;
-          const sticky2 = stickyMap();
-          const hit = assignConcepts(st.ztPool, bks2[0], sticky2);
-          if (st.prevPool && st.prevPool.length && bks2[1]) {
-            assignConcepts(st.prevPool, bks2[1], sticky2);
-          }
-          if (!hit) return;
-          st.conceptBlocks = bks2[0].map(function (b) { return Object.assign({}, b, { stale: !!bks2[0].stale }); });
-          st.conceptNested = nestedFromBlocks(bks2[0]);
-          saveSticky(sticky2);
-          st.market.conceptMode = true;
-          /* 迟到补挂本身也要可测量：延迟与补挂后的覆盖率 */
-          st.market.conceptStats = {
-            at: Date.now(),
-            coverage: st.ztPool.length ? hit / st.ztPool.length : 0,
-            budgetMiss: true,
-            lateMs: Date.now() - bkStartedAt
-          };
-          recomputeAfterConcepts();
-        }).catch(function () { /* 同花顺真失败：保持东财行业口径 */ });
-      }
 
       st.zbPool = zbPool;            // 尾盘分析要用（冰山这类炸板股不在涨停池里）
 
@@ -423,8 +404,7 @@
       const hotList = S.hotPoolStale() || [];
       st.hotList = hotList;
 
-      /* 板块口径桥：强势股东财行业 → 今日概念。共振/主线分/板块地位分/
-         板块内审美都靠它才能在题材口径下看到未涨停的强势成员（R-D0-08） */
+      /* 强势股只按自己的代码匹配源名单，禁止行业投票推断题材。 */
       rebuildConceptBridge(ztPool);
       st.hotBridged = bridgedExtras(hotList, st.conceptBridge);
       rebuildIndustryMemo(ztPool);   // off-pool 候选的板块归属（总龙评选公平性）
@@ -501,6 +481,32 @@
       };
       st.short = pool;
       st.ztPool = ztPool;
+      if (bkP && typeof bkP.then === 'function') {
+        bkP.then(function (bks2) {
+          if (!bks2 || !bks2[0]) return;
+          if (!current() || !st.market || st.ztPool !== ztPool || conceptLanded) return;
+          if (!st.ztPool || !st.ztPool.length) return;
+          const sticky2 = stickyMap();
+          const hit = assignConcepts(st.ztPool, bks2[0], sticky2);
+          if (st.prevPool && st.prevPool.length && bks2[1]) {
+            assignConcepts(st.prevPool, bks2[1], {}, prevDay);
+          }
+          if (!hit) return;
+          st.conceptBlocks = bks2[0].map(function (b) { return Object.assign({}, b, { stale: !!bks2[0].stale }); });
+          st.conceptNested = nestedFromBlocks(bks2[0]);
+          saveSticky(sticky2);
+          st.market.conceptMode = true;
+          /* 迟到补挂本身也要可测量：延迟与补挂后的覆盖率 */
+          st.market.conceptStats = {
+            at: Date.now(),
+            coverage: st.ztPool.length ? hit / st.ztPool.length : 0,
+            budgetMiss: true,
+            lateMs: Date.now() - bkStartedAt
+          };
+          recomputeAfterConcepts();
+        }).catch(function () { /* 同花顺真失败：保持东财行业口径 */ });
+      }
+
       st.lastMarketLoad = Date.now();
 
       await refreshDecisionContext();
@@ -519,6 +525,10 @@
     } finally {
       st.loading = false;
       setRefreshSpin(false);
+      if (st.marketReload) {
+        st.marketReload = false;
+        setTimeout(function () { loadMarket(true); }, 0);
+      }
       if(!current())return;
       render();
       perfMark('loaded');
@@ -532,7 +542,7 @@
       if (st.pfTab === 'watch' || (st.watch && st.watch.rows.length)) {
         loadWatch().then(function () { if (st.pfTab === 'watch') render(); }).catch(function () {});
       }
-      setTimeout(function () { shadowCheck(); }, 1200);
+      setTimeout(function () { sourceCheck(); }, 1200);
     }
 
     // 后台补总龙：强势股榜回来后再算一次，可能把未涨停的人气票顶上来
@@ -756,7 +766,7 @@
             /* 腾讯报价无行业字段：从归属 memo 取（恒落「其他」会压掉
                卫冕者的主线/板块地位分，见 industryMemoFrom） */
             boards: 0,
-            industry: (st.industryMemo && st.industryMemo[leaderLock.code]) || '其他',
+            ...memoMembership(leaderLock.code),
             inPool: false,
             trend: bars ? E.trendOfBars(bars) : null, bars: bars,
             leaderParts: { tr: 0, pop: 0, str: 0, init: 0, pos: 0, sec: 0, main: 0 },
@@ -816,7 +826,7 @@
       /* 主线板块的高标/龙一保送（按连板高度取）：主线龙一可打是战法口径；
          按「额」取会让主线内低额票永远轮不到，按「高度」取的票自带身位 */
       push(inPool.filter(function (c) {
-        const m = c.industry && mainlineMap[c.industry];
+        const m = c.industry && mainlineMap[E.primarySector(c)];
         return !!(m && m.isMainline);
       }).sort(byAmt).slice(0, MAINLINE_FINALISTS));
     }
@@ -885,7 +895,7 @@
         price: q.price || 0, pct: q.pct || 0,
         amount: q.amount || 0, floatCap: q.floatCap || 0,
         turnover: q.turnover || 0,
-        boards: 0, industry: '其他',
+        boards: 0, ...memoMembership(p.code),
         inPool: false, trendGate: true,
         trend: p.trend, bars: p.bars
       };
@@ -937,7 +947,7 @@
             boards: 0, currentBoards: 0, recentBoards: r.boards || 0,
             /* 腾讯报价无行业字段：从归属 memo 取，歇一天的强势股不吃
                「其他」伪板块的分数歧视（industryMemoFrom） */
-            industry: (st.industryMemo && st.industryMemo[r.code]) || '其他',
+            ...memoMembership(r.code),
             inPool: false, recent: true,
             trend: bars ? E.trendOfBars(bars) : null, bars: bars
           };
@@ -969,7 +979,7 @@
           code: leaderLock.code, name: quote.name || leaderLock.name,
           price: quote.price, pct: quote.pct, amount: quote.amount,
           boards: 0,
-          industry: (st.industryMemo && st.industryMemo[leaderLock.code]) || '其他',
+          ...memoMembership(leaderLock.code),
           inPool: false,
           trend: bars ? E.trendOfBars(bars) : null, bars: bars, src: 'offpool'
         };
@@ -1034,7 +1044,7 @@
         if (!genuine && keep && (keep.pct || 0) > -7 && keep.boards > 0) {
           leader.companion = {
             code: keep.code, name: keep.name, score: keep.leaderScore,
-            boards: keep.boards || 0, trend: keep.trend,
+            boards: keep.boards || 0, trend: keep.trend, ...E.membershipFields(keep),
             kind: leader.companion.kind === '伴生龙' ? '伴生龙' : '次龙',
             why: '卫冕期内保持'
           };
@@ -1171,7 +1181,7 @@
         : '不在同一条线');
       const item = {
         code: c.code, name: c.name, score: c.leaderScore,
-        industry: c.industry, pct: c.pct,
+        ...E.membershipFields(c), pct: c.pct,
         boards: c.boards || 0, trend: c.trend, corr: corr, follow: follow,
         pace: +gainRatio(c).toFixed(2),
         kind: (sameStart && capped && sync) ? '伴生龙' : '次龙',
@@ -1236,6 +1246,7 @@
       return;
     }
     if (!hot || !hot.length || !current() || st.market!==market) return;
+    st.hotList=hot; rebuildConceptBridge(); st.hotBridged=bridgedExtras(hot,st.conceptBridge); rebuildIndustryMemo();
 
     // 用原始池子重算，不能用已评分对象——二次评分会让 tags/flags 重复累积
     const ztPool = st.ztPool || [];
@@ -1281,7 +1292,13 @@
   function captureRiskAnchors() {
     const date = E.cstDateStr();
     let rec = U.store.get('risk.anchors', null);
-    if (rec && rec.date === date && rec.items && rec.items.length) return rec.items;
+    if (rec && rec.date === date && rec.items && rec.items.length) {
+      if (rec.classificationVersion!==2) {
+        rec.items=rec.items.map(x=>Object.assign({},x,{industry:x.hybk || '',concepts:[]}));
+        rec.classificationVersion=2;U.store.set('risk.anchors',rec);
+      }
+      return rec.items;
+    }
     const previousDates = YB.ledger ? YB.ledger.dates().filter(function (d) { return d.replace(/-/g, '') < date.replace(/-/g, ''); }) : [];
     const lastDate = previousDates.length ? previousDates[previousDates.length - 1].replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3') : '';
     const recent = lastDate && Date.parse(date + 'T00:00:00Z') - Date.parse(lastDate + 'T00:00:00Z') <= 10 * 86400000;
@@ -1290,10 +1307,10 @@
       : st.market && st.market.leader;
     if (!l) return [];
     const items = [l].concat(l.companion ? [l.companion] : []).map(function (x) {
-      return { code: x.code, name: x.name, industry: x.industry || (st.industryMemo || {})[x.code] ||
-        (x.code === l.code ? l.industry : '') || '', role: x.code === l.code ? '总龙' : '伴生' };
+      const evidence=previous && previous.classificationVersion!==2 ? {industry:x.hybk || '',hybk:x.hybk || ''} : x;
+      return { code: x.code, name: x.name, ...E.membershipFields(evidence), role: x.code === l.code ? '总龙' : '伴生' };
     });
-    rec = { date: date, items: items, basis: previous ? 'previous-ledger' : 'first-observed' };
+    rec = { date: date, classificationVersion:2, items: items, basis: previous ? 'previous-ledger' : 'first-observed' };
     U.store.set('risk.anchors', rec);
     return items;
   }
@@ -1304,9 +1321,7 @@
     if (!market) return;
     const anchors = captureRiskAnchors();
     const rows = (st.short && st.short.list || []).slice(0, 60);
-    const shadow = YB.shadow && YB.shadow.read(U.store);
-    const paperCodes = shadow && YB.shadow.verify(shadow).ok ? shadow.positions.map(p => p.code).concat(shadow.orders.map(o => o.code)) : [];
-    const codes = Array.from(new Set(anchors.map(function (x) { return x.code; }).concat(rows.map(function (x) { return x.code; }), paperCodes)));
+    const codes = Array.from(new Set(anchors.map(function (x) { return x.code; }).concat(rows.map(function (x) { return x.code; }))));
     let qs = {};
     try { qs = await S.quotes(codes); } catch (e) { qs = {}; }
     if (market !== st.market) return;
@@ -1314,71 +1329,6 @@
     market.anchorRisk = E.anchorRisk(anchors, qs, { asOf: E.cstDateStr(), stale: market.stale, preopen: st.preopen });
     market.premiumState = E.premiumState(market.premium);
     rows.forEach(function (x) { x.executionQuote = qs[x.code] || null; });
-    await syncShadow();
-  }
-
-  let shadowBusy = false;
-  const SHADOW_MODEL_BUILD = ''; // Build replaces with the source-tree digest before obfuscation.
-  function shadowModelHash() {
-    if (!YB.shadow) return '';
-    if (SHADOW_MODEL_BUILD) return SHADOW_MODEL_BUILD;
-    return YB.shadow.hash([Object.keys(E).sort().map(k => [k, typeof E[k] === 'function' ? E[k].toString() : E[k]]),
-      Object.keys(S).sort().filter(k=>typeof S[k]==='function').map(k=>[k,S[k].toString()]),
-      syncShadow.toString(), decisionContext.toString(), captureRiskAnchors.toString(), buildLeaderCandidates.toString(), pickTotalLeader.toString()]);
-  }
-  /** No backfill of decisions: freeze only observations actually obtained in this session. */
-  async function syncShadow() {
-    if (!YB.shadow || shadowBusy) return;
-    const original = YB.shadow.read(U.store), m = st.market;
-    if (!original || original.status !== 'running' || !m || !m.emotion) return;
-    const frozenModel = shadowModelHash();
-    if (original.modelHash !== frozenModel || original.simulatorHash !== YB.shadow.fingerprint()) {
-      YB.shadow.save(U.store, YB.shadow.step(original, { at: Date.now(), modelHash: frozenModel })); return;
-    }
-    // Keep the closing observation: otherwise cross-session equity cannot be reconciled.
-    const closing = (m.indexes || []).some(q => String(q.time || '').slice(11, 16) >= '15:00') &&
-      (original.positions || []).some(p => !original.marks[p.code]?.closeConfirmed);
-    if (!closing && original.lastAt && Date.now() - original.lastAt < 180000) return;
-    shadowBusy = true;
-    try {
-      const rows = (st.short && st.short.list || []).slice(0, 20);
-      const quotes = Object.assign({}, st.decisionQuotes || {});
-      const day = E.cstDateStr(), clock = new Date(Date.now() + 8 * 3600000);
-      const minute = clock.getUTCHours() * 60 + clock.getUTCMinutes();
-      const trading = (minute >= 570 && minute < 690) || (minute >= 780 && minute < 900);
-      const sessionVerified = (m.indexes || []).some(q => String(q.time || '').replace(/-/g, '').slice(0, 8) === day.replace(/-/g, ''));
-      if (!sessionVerified) { st.shadowNotice = '指数没有当日交易时间，暂不推进影子账户'; return; }
-      let calendar = original.sessionCalendar || [];
-      if (original.calendarAt !== day) {
-        try {
-          const bars = await S.dayKline('sh000001', 320);
-          calendar = bars.map(b => { const d = String(b.date); return d.length === 8 ? d.slice(0,4)+'-'+d.slice(4,6)+'-'+d.slice(6) : d; }).filter(d => d <= day);
-        } catch (e) { calendar = []; }
-      }
-      if (m !== st.market || YB.shadow.read(U.store)?.seal !== original.seal) return;
-      const snaps = rows.map(x => {
-        const q = quotes[x.code] || x.executionQuote || {};
-        const ctx = Object.assign({}, decisionContext(x.code), { quote: q,
-          stale: m.stale, preopen: st.preopen, stopPct: original.rules.stopPct });
-        const gate = E.entryDecision(x, m.emotion, ctx);
-        const plan = E.plan({ capital: original.rules.initialCash, phaseKey: m.emotion.phaseKey,
-          emotion: m.emotion, score: x.score, stopPct: original.rules.stopPct, veto: gate.verdict !== 'buy' });
-        let theme=x.industry||'未分类';const seen=new Set();
-        while(st.conceptNested && st.conceptNested[theme] && !seen.has(theme)){seen.add(theme);theme=st.conceptNested[theme];}
-        return { code: x.code, name: x.name, theme, originalTheme:x.industry||'', score: x.score,
-          tags: (x.tags || []).slice(), flags: (x.flags || []).slice(), eligible: gate.verdict === 'buy',
-          weight: plan.firstEntry, reason: gate.reason, quoteTime: q.time || '',
-          execution: E.executionState(Object.assign({}, x, q), ctx), breadth: x.sectorBreadth || null };
-      });
-      const frame = { date: day, at: Date.now(), trading, sessionVerified, sessionCalendar: calendar,
-        modelHash: frozenModel, allowNew: !m.stale && !st.preopen && !m.emotion.dataIncomplete,
-        marketCap: m.emotion.maxPosition, quotes, decisions: snaps,
-        market: { updatedAt: m.updatedAt, source: m.quoteSrc, snapshot: m.snapshot,
-          emotion: m.emotion, anchorRisk: m.anchorRisk || null, premiumState: m.premiumState || null } };
-      const updated = YB.shadow.step(original, frame);
-      st.shadowNotice = YB.shadow.save(U.store, updated) ? '' : '影子账户写盘失败，本次结果只在当前会话中；请导出后再关闭应用';
-    } catch (e) { st.shadowNotice = '影子验证暂停：' + (e.message || '数据异常'); }
-    finally { shadowBusy = false; }
   }
 
   function decisionContext(code) {
@@ -1398,13 +1348,15 @@
    * 启动时先把上次的快照铺上去（标注数据时间），再静默刷新。
    * ------------------------------------------------------- */
   const SNAP_TTL = 12 * 3600 * 1000;   // 超过 12 小时的快照不铺，避免展示过期盘面
+  let lastSnapContent = '';            // 30 秒刷新常常只有 at 在变，内容没变就不重写
+  let lastSnapWriteAt = 0;            // 但 at 也不能永远不更新：超过 6 小时补写一次，快照 12 小时有效期才不会误判过期
 
   function saveSnapshot() {
     if (!st.market) return;
     try {
       const m = st.market;
       const payload = {
-        v: 3,
+        v: 4,
         at: Date.now(),
         market: {
           indexes: m.indexes,
@@ -1433,7 +1385,7 @@
               list: (l.list || []).map(function (x) {
                 return {
                   code: x.code, name: x.name, price: x.price, pct: x.pct,
-                  sealAmount: x.sealAmount, industry: x.industry
+                  sealAmount: x.sealAmount, ...E.membershipFields(x)
                 };
               })
             };
@@ -1444,8 +1396,13 @@
         }
       };
       // 体积保护：快照只服务首屏，没必要为它冒配额风险
-      if (JSON.stringify(payload).length > 900000) return;
-      U.store.set('snap.market', payload);
+      const raw = JSON.stringify(payload);
+      if (raw.length > 900000) return;
+      const content = raw.replace(/("at":)\d+/, '$1');
+      if (content === lastSnapContent && Date.now() - lastSnapWriteAt < 6 * 3600 * 1000) return;
+      lastSnapContent = content;
+      lastSnapWriteAt = Date.now();
+      U.store.set('snap.market', payload, { raw: raw });
     } catch (e) { /* 配额满就放弃快照，不影响功能 */ }
   }
 
@@ -1453,7 +1410,7 @@
     try {
       const rec = U.store.get('snap.market', null);
       if (!rec || !rec.market || !rec.market.emotion) return false;
-      if (rec.v !== 3) return false;   // 结构变了就作废旧快照
+      if (rec.v !== 4) return false;   // 结构变了就作废旧快照
       if (Date.now() - (rec.at || 0) > SNAP_TTL) return false;
       st.market = rec.market;
       st.market.stale = true;
@@ -1639,16 +1596,6 @@
     };
   }
 
-  /**
-   * 龙头候选池 = 涨停股 + 当日强势股
-   * 龙头不一定涨停：行业龙头可能只涨 6%，但成交额、换手远高于连板杂毛。
-   */
-  /**
-   * 把涨停股的「行业」换成「题材」。
-   * blocks 来自同花顺 block_top（每块带完整涨停成分）。一只票可能同时在
-   * 机器人概念 / 人形机器人 / 新能源汽车里，取成分最大的那个作为主归属——
-   * 否则同一只票会在板块榜上出现三次，涨停家数也被重复计算。
-   */
   /** unix 秒 → HHMMSS（强制按东八区，避免设备时区不同算错封板时间） */
   function hhmmss(ts) {
     if (!ts) return 0;
@@ -1656,39 +1603,22 @@
     return d.getUTCHours() * 10000 + d.getUTCMinutes() * 100 + d.getUTCSeconds();
   }
 
-  /**
-   * 涨停股 → 题材归属 + 备用源缺失字段。
-   *
-   * 除了归板块，这里还补首封时间：block_top 的 first_limit_up_time（unix 秒）。
-   * 不补的话，走同花顺备用源时「主动性」对所有票都等于 0.5，这项等于作废，
-   * 总龙判定会退化成「趋势 + 成交额」——九阳这种缩量封死的大票会吃亏。
-   * （炸板次数原从炸板池名单推断，已改由分时画像 sealProfile 回填，
-   * brokenSet 参数随之删除——调用方不再需要传炸板池。）
-   */
-  /**
-   * 当日粘滞归属的存取（R-L3A-22 的跨会话延伸，2026-11-28）。
-   * 盘中 WebView 被杀重启后，若无落盘，首轮会按「成分最大」重新归属，
-   * 板块榜与重启前对不上——落盘一份（单键、按日期失效），重启后接着用。
-   */
+  // 当日成员证据与主展示一起缓存，旧版无证据映射不迁移。
   let lastStickyJson = '';    // 内容没变不重写（30s 轮询的写放大的闸）
   function stickyMap() {
-    if (st.conceptSticky && st.conceptSticky.date === U.dateStr()) return st.conceptSticky.map;
+    if (st.conceptSticky && st.conceptSticky.v === 2 && st.conceptSticky.date === U.dateStr()) return st.conceptSticky.map;
     const saved = U.store.get('conceptSticky', null);
-    if (saved && saved.date === U.dateStr() && saved.map) {
+    if (saved && saved.v === 2 && saved.date === U.dateStr() && saved.map) {
       st.conceptSticky = saved;
-      /* 母题嵌套随粘滞一起落盘：归属和嵌套是同一个归属事实的两半——
-         只恢复归属不恢复嵌套，重启后概念接口一旦再失败，
-         双主线（机器人概念+人形机器人双金标）会在本次会话回归 */
-      if (!st.conceptNested && saved.nested) st.conceptNested = saved.nested;
       return saved.map;
     }
     return {};
   }
   function saveSticky(map) {
-    st.conceptSticky = { date: U.dateStr(), map: map };
+    st.conceptSticky = { v: 2, date: U.dateStr(), map: map };
     try {
       const payload = {
-        date: st.conceptSticky.date, map: map, nested: st.conceptNested || {}
+        v: 2, date: st.conceptSticky.date, map: map
       };
       const json = JSON.stringify(payload);
       if (json !== lastStickyJson) {
@@ -1698,174 +1628,95 @@
     } catch (e) { /* 配额满就算了 */ }
   }
 
-  /* ============================================================
-   * 板块口径桥（R-D0-08，2026-11-28）
-   *
-   * 题材成为主口径（R-D0-07）后暴露的推理层缺口：涨停池的板块名是
-   * 同花顺概念，强势股榜/总龙候选的行业是东财 f100——两套名字对不上，
-   * 四处消费点全部系统性失效：
-   *   ① rankMainlines 指数共振：extras 按名字匹配 map，匹配不上即弃
-   *      → 题材模式下共振特征几乎恒 false；
-   *   ② leaderParts 主线分 mainlineMap[东财行业] → 未涨停强势股恒 0 分；
-   *   ③ pickLeader bySector 把强势股隔离进行业名分组 → 板块地位分失效；
-   *   ④ sectorDetail 板块内审美丢掉强势未涨停成员。
-   * 桥的构成：已归属概念的涨停股按其东财行业（hybk）投票——某行业
-   * ≥2 票且 ≥50% 指向同一概念时，该行业的强势股桥接进概念。
-   * 只影响推理/评分用的副本，不改行情行自身 industry（个股页仍显示
-   * 原行业，用户看到的数据来路不变）。
-   * ============================================================ */
+  // 逐代码关联表，保留函数名供旧调试入口使用；禁止按行业投票推广。
   function conceptBridgeFrom(pool) {
-    const votes = {};
-    (pool || []).forEach(function (x) {
-      if (!x || !x.hybk || !x.industry || x.industry === '其他') return;
-      if (x.industry === x.hybk) return;            // 未命中概念的票不投票
-      const v = votes[x.hybk] || (votes[x.hybk] = {});
-      v[x.industry] = (v[x.industry] || 0) + 1;
-    });
-    const bridge = {};
-    Object.keys(votes).forEach(function (ind) {
-      let best = null, bestN = 0, total = 0;
-      Object.keys(votes[ind]).forEach(function (c) {
-        total += votes[ind][c];
-        if (votes[ind][c] > bestN) { best = c; bestN = votes[ind][c]; }
-      });
-      if (best && bestN >= 2 && bestN / total >= 0.5) bridge[ind] = best;
-    });
-    return bridge;
+    const map = {};
+    (pool || []).forEach(x => { if (E.conceptsOf(x).length) map[x.code] = E.membershipFields(x); });
+    return map;
   }
-
   function rebuildConceptBridge(pool) {
-    /* 参数优先：loadMarket 里本轮池要到最后才赋给 st.ztPool，
-       传局部池；重算路径（recomputeAfterConcepts）传 st.ztPool。 */
-    st.conceptBridge = conceptBridgeFrom(pool || st.ztPool);
+    const extras=(st.hotList || []).map(x=>Object.assign({},x));
+    assignConcepts(extras,st.conceptBlocks || [],{});
+    st.conceptBridge = Object.assign(conceptBridgeFrom(extras),conceptBridgeFrom(pool || st.ztPool));
     return st.conceptBridge;
   }
-
-  /**
-   * 母题嵌套判定（R-D0-08 配套）：从 block_top 成分算概念间包含关系。
-   * 小概念 ≥70% 成分出现在某个更大概念里 → 视为母题的子标签
-   * （机器人概念 ⊇ 人形机器人），主线判定时让位，板块榜不再双金标。
-   * 引擎做不了这件事：池内归属一对一、板块成员集合天然不相交，
-   * 比不出重叠——只有这里拿得到概念成分全集。
-   */
-  function nestedFromBlocks(blocks) {
-    const arr = (blocks || []).filter(function (b) {
-      return b && b.name && Array.isArray(b.codes) && b.codes.length;
-    }).map(function (b) {
-      const set = {};
-      b.codes.forEach(function (c) { set[c] = 1; });
-      return { name: b.name, n: b.codes.length, set: set };
-    });
-    arr.sort(function (a, b) { return b.n - a.n; });
-    const nested = {};
-    arr.forEach(function (small, i) {
-      for (let j = 0; j < i && !nested[small.name]; j++) {
-        const big = arr[j];
-        let overlap = 0;
-        Object.keys(small.set).forEach(function (code) {
-          if (big.set[code]) overlap++;
-        });
-        if (overlap / small.n >= 0.7) nested[small.name] = big.name;
-      }
-    });
-    return nested;
+  function nestedFromBlocks() { return {}; }
+  function bridgedExtras(hotList, members) {
+    return (hotList || []).map(x => members && members[x.code]
+      ? Object.assign({}, x, members[x.code], { hybk: x.hybk || x.industry || members[x.code].hybk }) : x);
   }
-
-  /** 给强势股列表套上桥（原数组不动，映射成副本）；无桥时原样返回 */
-  function bridgedExtras(hotList, bridge) {
-    if (!hotList || !hotList.length || !bridge || !Object.keys(bridge).length) {
-      return hotList || [];
-    }
-    return hotList.map(function (x) {
-      const c = x && bridge[x.industry];
-      return c ? Object.assign({}, x, { industry: c, bridged: true }) : x;
-    });
-  }
-
-  /**
-   * code → 板块归属 memo（R-D0-08 补全，2026-11-28）。
-   *
-   * 总龙评选的 off-pool 候选（近5日涨停候选 / 卫冕总龙延续 / 盘前弱身份
-   * 翻正）都来自腾讯报价——报价根本不带行业字段，`quote.industry || '其他'`
-   * 恒落「其他」：题材口径下主线分、板块地位分对这类票恒为 0，「身份由
-   * 趋势决定」的评选被系统性压分。口径桥修好了强势榜候选，这里把剩下的
-   * 路径也接上：归属事实在本地都有（池/粘滞/强势股缓存），
-   * 推断不该比本地事实的总和更弱。
-   * 解析优先级：今日池（已归属概念）→ 昨日池 → 当日粘滞（概念）→
-   * 强势股榜东财行业（套口径桥）→ 本地强势股缓存（跨会话）。
-   */
-  function industryMemoFrom(pool, prevPool, sticky, hotList, bridge, diskHot) {
+  function industryMemoFrom(pool, prevPool, sticky, hotList, members, diskHot) {
     const memo = {};
-    const put = function (code, ind) {
-      if (code && ind && ind !== '其他' && ind !== '' && !memo[code]) memo[code] = ind;
-    };
-    (pool || []).forEach(function (x) { if (x) put(x.code, x.industry); });
-    (prevPool || []).forEach(function (x) { if (x) put(x.code, x.industry); });
-    Object.keys(sticky || {}).forEach(function (code) {
-      put(code, sticky[code] && sticky[code].name);
+    const put = x => { if (x && x.industry && x.industry !== '其他' && !memo[x.code]) memo[x.code] = x.industry; };
+    (pool || []).forEach(put);
+    (prevPool || []).forEach(x => put({code:x.code,industry:E.originalIndustry(x)}));
+    Object.keys(sticky || {}).forEach(code => {
+      const c = sticky[code]; if (c && E.conceptsOf(c).length) put({code,industry:c.name});
     });
-    const applyBridge = function (x) {
-      return (bridge && bridge[x.industry]) || x.industry;
-    };
-    (hotList || []).forEach(function (x) { if (x) put(x.code, applyBridge(x)); });
-    (diskHot || []).forEach(function (x) { if (x) put(x.code, applyBridge(x)); });
+    (hotList || []).concat(diskHot || []).forEach(x => put(members && members[x.code]
+      ? Object.assign({}, x, members[x.code]) : x));
     return memo;
   }
-
   function rebuildIndustryMemo(pool) {
-    /* 参数优先：loadMarket 里本轮池要到最后才赋给 st.ztPool（同口径桥） */
     let diskHot = [];
-    try {
-      const disk = U.store.get('hot.disk', null);
-      if (disk && Array.isArray(disk.list)) diskHot = disk.list;
-    } catch (e) { /* 无缓存就算了 */ }
-    st.industryMemo = industryMemoFrom(pool || st.ztPool, st.prevPool,
-      stickyMap(), st.hotList, st.conceptBridge, diskHot);
+    try { const disk = U.store.get('hot.disk', null); if (disk && Array.isArray(disk.list)) diskHot = disk.list; } catch (e) {}
+    st.industryMemo = industryMemoFrom(pool || st.ztPool, st.prevPool, stickyMap(), st.hotList, st.conceptBridge, diskHot);
+    st.membershipMemo = Object.assign({}, st.conceptBridge || {}, conceptBridgeFrom(pool || st.ztPool));
+    Object.keys(stickyMap()).forEach(code => {
+      const c = stickyMap()[code];
+      if (!st.membershipMemo[code] && E.conceptsOf(c).length) st.membershipMemo[code] = {
+        industry:c.name, hybk:c.hybk || '', concepts:E.conceptsOf(c).map(x=>Object.assign({},x,{stale:true})) };
+    });
     return st.industryMemo;
   }
-
-  /* 2026-11-28(用户报障「题材榜单一直在变」):加第 4 参 sticky——当日已归属的
-     概念若今天仍在榜上就保持不换。旧逻辑每次刷新都按「成分最大的概念」重选,
-     两个概念成分数接近时,盘中排名一翻转归属就跳,板块榜跟着一直变。 */
-  function assignConcepts(pool, blocks, sticky) {
+  function memoMembership(code) {
+    return st.membershipMemo && st.membershipMemo[code] || { industry:(st.industryMemo || {})[code] || '其他' };
+  }
+  function restoreConcepts(pool, sticky) {
+    let hit = 0;
+    (pool || []).forEach(x => {
+      const c = sticky && sticky[x.code];
+      if (!c || !E.conceptsOf(c).some(m=>m.asOf===U.dateStr())) return;
+      x.hybk = x.hybk || c.hybk || x.industry;
+      x.concepts = E.conceptsOf(c).filter(m=>m.asOf===U.dateStr()).map(m => Object.assign({}, m, { stale:true }));
+      x.industry = c.name; x.conceptDays = c.days || 0; hit++;
+    });
+    return hit;
+  }
+  function assignConcepts(pool, blocks, sticky, expectedDate) {
+    const date = String(expectedDate || U.dateStr()).replace(/^(\d{4})(\d{2})(\d{2})$/,'$1-$2-$3');
     if (!pool || !pool.length) return 0;
-    const best = {};
-    const seal = {};
-    const blocksByName = {};
-    (blocks || []).forEach(function (b) {
-      blocksByName[b.name] = b;
-      (b.codes || []).forEach(function (c) {
-        const cur = best[c];
-        if (!cur || b.ztNum > cur.ztNum) best[c] = b;
+    const byCode = {}, seal = {};
+    (blocks || []).forEach(b => {
+      if (!b || !b.name || b.asOf !== date || !(b.observedAt > 0 && b.observedAt <= Date.now()+60000)) return;
+      (b.codes || []).forEach(code => {
+        const arr = byCode[code] || (byCode[code] = []);
+        if (!arr.some(c => c.name === b.name)) arr.push({ name:b.name, days:b.days || 0,
+          source:'ths-block-top', scope:'limit-up-sample', asOf:b.asOf, observedAt:b.observedAt,
+          stale:!!(blocks.stale || b.stale) });
       });
-      (b.stocks || []).forEach(function (x) {
-        const cur = seal[x.code];
-        if (!cur || (x.first && (!cur.first || x.first < cur.first))) seal[x.code] = x;
+      (b.stocks || []).forEach(x => {
+        const prev = seal[x.code];
+        /* 封板时间为 0 表示该板块没提供，不能因为它排在前面就挡住后面板块的
+           有效首封时间；有效值之间取最早。 */
+        if (!prev || (x.first && (!prev.first || x.first < prev.first))) seal[x.code] = x;
       });
     });
     let hit = 0;
-    pool.forEach(function (x) {
-      let b = best[x.code];
+    pool.forEach(x => {
+      const original = E.originalIndustry(x) || x.hybk || x.industry || '其他';
+      const members = (byCode[x.code] || []).sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
       const keep = sticky && sticky[x.code];
-      if (keep && keep.name !== (b && b.name) && blocksByName[keep.name]) {
-        b = blocksByName[keep.name];   // 当日粘滞:已归属概念仍在榜,保持
-      }
-      if (b) {
-        if (!x.hybk) x.hybk = x.industry;   // 留一份东财行业，逐只票还能看出原口径
-        x.industry = b.name;
-        x.conceptDays = b.days;
-        if (sticky) sticky[x.code] = { name: b.name, days: b.days };
+      // 旧主展示只有仍被本轮代码名单证明时才保留；新增不按涨停数择优。
+      const primary = members.find(c => keep && keep.name === c.name) || members[0];
+      x.hybk = original; x.concepts = members; x.industry = primary ? primary.name : original;
+      x.conceptDays = primary ? primary.days : 0;
+      if (primary) {
         hit++;
-      }
-      const s = seal[x.code];
-      if (s && s.first && !x.firstSeal) {
-        x.firstSeal = hhmmss(s.first);
-        x.lastSeal = hhmmss(s.last || s.first);
-        x.sealFromThs = true;
-      }
-      /* 炸板次数不再从炸板池推断（旧 brokeBoard 标志已删）：
-         东财池直接给 breakTimes；同花顺池由分时画像 sealProfile.breaks
-         在 enrichTails 里回填。炸板池信息保留给尾盘/弱转强逻辑使用。 */
+        if (sticky) sticky[x.code] = { name:primary.name, days:primary.days, hybk:original, concepts:members.map(c=>Object.assign({},c)) };
+      } else if (sticky) delete sticky[x.code];
+      const t = seal[x.code];
+      if (t && t.first && !x.firstSeal) { x.firstSeal = hhmmss(t.first); x.lastSeal = hhmmss(t.last || t.first); x.sealFromThs = true; }
     });
     return hit;
   }
@@ -1879,7 +1730,7 @@
    */
   function recomputeAfterConcepts() {
     if (!st.market || !st.ztPool || !st.ztPool.length) return;
-    /* 归属变了，口径桥跟着重建（强势股的桥接目标可能换概念） */
+    /* 逐代码证据跟随本轮归属重建。 */
     rebuildConceptBridge();
     st.hotBridged = bridgedExtras(st.hotList || [], st.conceptBridge);
     rebuildIndustryMemo();
@@ -1906,6 +1757,7 @@
     st.market.ladder = buildLadder(st.ztPool);   // 梯队行的板块名跟着换
     stampIdentityTags();
     saveSnapshot();
+    recordLedger();
     if (st.tab === 'market' || st.tab === 'picks') scheduleRender();
   }
 
@@ -1986,10 +1838,13 @@
           price: quote.price, pct: quote.pct,
           amount: quote.amount || r.amount || 0,
           boards: r.boards || 0,
-          industry: (st.industryMemo && st.industryMemo[r.code]) || '其他',
+          ...memoMembership(r.code),
           inPool: false, trend: t, bars: bars
         });
       }
+      /* 逐只用 barsOf 是串行网络调用，期间可能已有新一轮 loadMarket；
+         旧盘面算出的身份不能写回当前市场，也不能落盘成明天的卫冕锚点。 */
+      if (st.market !== m || m.leader !== L) return;
       const pick = E.pickByTrend(cands);
       if (!pick || pick.code === L.code) return;     // 趋势也同意现任——不用修
 
@@ -2012,7 +1867,7 @@
   }
 
   /**
-   * 影子对账（shadow reconciliation）
+   * 备用源家数对账（source reconciliation）
    *
    * 主源正常时，备用源根本不会被调用，也就无从知道它还能不能用、
    * 两边的数对不对得上。等主源真挂了才发现备用源早就坏了，是这类系统
@@ -2023,7 +1878,7 @@
    * 拉全量名单来对账会把备用源的配额提前耗掉——备用源要留到真需要时用。
    */
   let xAt = 0;
-  async function shadowCheck() {
+  async function sourceCheck() {
     if (!st.market || st.market.degraded) return;
     const market=st.market;
     if (Date.now() - xAt < 10 * 60 * 1000) return;
@@ -2044,6 +1899,7 @@
    * 总龙、伴生龙、评分前 8。补完重绘一次，不阻塞首屏。
    */
   let tailBusy = false;
+  const tailMemo = new Map();
   let tailsAt = 0;                 // 上一轮整池补数的时刻
   let lastTailRender = 0;
   /* 流式补尾盘的渲染节流（2026-11-28，界面闪烁修复②）：
@@ -2072,21 +1928,36 @@
       const targets = st.short.list.slice(0, 60);
       let changed = 0;
       for (let i = 0; i < targets.length; i++) {
-        const x = targets[i];
+        const x = targets[i], cached=tailMemo.get(x.code);
+        if (cached && Date.now()-cached.at<5*60000 && cached.asOf===E.cstDateStr()) {
+          Object.assign(x,cached.fields); continue;
+        }
         if (!fullPass && x.tailDone) continue;   // 增量轮只补没补过的票
-        if (x.veto) continue;
         let min = null;
-        try { min = await S.minuteData(x.code); } catch (e) { min = null; }
+        try { min = await S.minuteData(x.code); } catch (e) {}
         if(st.market!==market||st.short!==short)return;
-        if (!min) continue;
         let room = null;
         try {
-          const bars = await S.dayKline(x.code, 130, 120);
-          room = E.alertRoom(bars, x.code);
-        } catch (e) { room = null; }
+          const rule=E.alertRule(x.code);
+          const stock=await S.alertSeries(x.code);
+          if(st.market!==market||st.short!==short)return;
+          let benchmark=null;
+          if (rule) { try { benchmark=await S.alertSeries(rule.benchmarkCode); } catch(e) {} }
+          /* 基准请求同样可能跨过一次恢复/重置（st.market 会被置空），
+             下面读 st.market.indexes 前必须再确认一次。 */
+          if(st.market!==market||st.short!==short)return;
+          room=E.alertRoom(stock.bars,x.code,{name:x.name,source:stock.source,adjustment:stock.adjustment,observedAt:stock.observedAt,
+            noPriceLimit:x.noPriceLimit,corporateAction:x.corporateAction,
+            quoteTime:(st.market.indexes || []).map(q=>String(q.time||'')).find(t=>/^\d{4}-\d\d-\d\d /.test(t)) || '',
+            asOf:(st.market.indexes || []).map(q=>String(q.time||'').slice(0,10)).find(d=>/^\d{4}-\d\d-\d\d$/.test(d)) || E.cstDateStr(),
+            benchmarkCode:benchmark && benchmark.code,benchmarkBars:benchmark && benchmark.bars});
+        } catch (e) {
+          room={state:'unknown',reason:'异动专用日线暂缺',dev3:null,room3:null,near3:false};
+        }
         if(st.market!==market||st.short!==short)return;
         x.alertRoom = room;
-        x.tail = E.tailStats(min, room ? { dev3: room.dev3, line3: room.line3 } : null);
+        x.tail = E.tailStats(min, room);
+        if (!min) { changed++; continue; }
         /* 封板画像：炸板几次不够，还要看几点回封 */
         x.seal = E.sealProfile(min);
         const q = (st.decisionQuotes || {})[x.code];
@@ -2095,7 +1966,10 @@
            这里回填，让主动性扣分与「封死锁筹」判定读到真值 */
         if (x.seal && x.seal.breaks != null && !x.breakTimes) x.breakTimes = x.seal.breaks;
         x.tailDone = true;
-        if (x.tail) { changed++; tailRenderThrottled(); }
+        if (room && room.state==='estimate') tailMemo.set(x.code,{at:Date.now(),asOf:E.cstDateStr(),
+          fields:{tail:x.tail,seal:x.seal,alertRoom:room,tailDone:true}});
+        if(tailMemo.size>240)tailMemo.delete(tailMemo.keys().next().value);
+        if (x.tail || room) { changed++; tailRenderThrottled(); }
       }
       /* 炸板股不在涨停池里，但「尾盘投河」恰恰多发生在它们身上
          （11-24 的冰山冷热：尾盘 -2.9%、收在均价下、高点回落 8%）。
@@ -2124,7 +1998,7 @@
 
       /* 只有整池跑完才重置计时；增量轮重置会让「5 分钟一次的全量重算」永远到不了 */
       if (fullPass) tailsAt = Date.now();
-      if (changed || zbTails.length) scheduleRender();
+      if (changed || zbTails.length) { recordLedger(); scheduleRender(); }
     } finally {
       tailBusy = false;
     }
@@ -2139,7 +2013,7 @@
       out.push({
         code: x.code, name: x.name, price: x.price, pct: x.pct,
         amount: x.amount, floatCap: x.floatCap, turnover: x.turnover,
-        boards: x.boards, currentBoards: x.boards, recentBoards: x.boards, industry: x.industry || '其他', inPool: true,
+        boards: x.boards, currentBoards: x.boards, recentBoards: x.boards, ...E.membershipFields(x), inPool: true,
         /* 主动性（封板时间 / 封单 / 炸板）要用，缺了总龙会被尾盘回封的票顶掉 */
         firstSeal: x.firstSeal || 0, sealAmount: x.sealAmount || 0,
         breakTimes: x.breakTimes || 0
@@ -2156,7 +2030,7 @@
       out.push({
         code: x.code, name: x.name, price: x.price, pct: x.pct,
         amount: x.amount, floatCap: x.floatCap, turnover: x.turnover,
-        boards: 0, industry: x.industry || '其他', inPool: false
+        boards: 0, ...E.membershipFields(x), inPool: false
       });
     });
     return out;
@@ -2219,6 +2093,7 @@
   let ledgerDate = '';
   let ledgerAt = 0;
   let ledgerClosedDone = false;
+  let ledgerEvidence = '';
 
   function buildLedgerRecord() {
     const m = st.market;
@@ -2228,19 +2103,19 @@
     const pool = (st.short && st.short.list) || [];
     const top = pool.slice(0, 10).map(function (x) {
       return {
-        code: x.code, name: x.name, boards: x.boards || 0,
+        code: x.code, name: x.name, boards: x.boards || 0, ...E.membershipFields(x), alertRoom:x.alertRoom || null,
         score: x.score, tags: (x.tags || []).slice(0, 4)
       };
     });
     return {
-      date: U.dateStr(),
+      date: U.dateStr(), classificationVersion:2,
       leader: L ? {
-        code: L.code, name: L.name, score: L.leaderScore, boards: L.boards || 0, industry: L.industry || '',
+        code: L.code, name: L.name, score: L.leaderScore, boards: L.boards || 0, ...E.membershipFields(L),
         held: !!L.lockHeld,
         why: L.holdWhy || (L.tookOver ? '换人：' + L.tookOver.why : '')
       } : null,
       companion: (L && L.companion) ? {
-        code: L.companion.code, name: L.companion.name, score: L.companion.score, industry: L.companion.industry || '',
+        code: L.companion.code, name: L.companion.name, score: L.companion.score, ...E.membershipFields(L.companion),
         kind: L.companion.kind, corr: L.companion.corr == null ? null : +L.companion.corr.toFixed(2),
         boards: L.companion.boards || 0, why: L.companion.why || ''
       } : null,
@@ -2272,11 +2147,14 @@
     const now = Date.now();
     const sameDay = ledgerDate === rec.date;
     const closed = U.marketState() === 'closed';
-    if (sameDay && closed && ledgerClosedDone) return;          // 收盘后补写完就不再动
+    const evidence=JSON.stringify(rec.top.map(x=>[x.code,x.concepts,x.alertRoom]));
+    const enriched=evidence!==ledgerEvidence;
+    if (sameDay && closed && ledgerClosedDone && !enriched) return;          // 收盘后补写完就不再动
     if (sameDay && !closed && now - ledgerAt < 3 * 60 * 1000) return;
     if (YB.ledger.append(rec)) {
       ledgerDate = rec.date;
       ledgerAt = now;
+      ledgerEvidence = evidence;
       if (closed) ledgerClosedDone = true;
     }
   }
@@ -2354,8 +2232,10 @@
       if (!cand.length) throw new Error('没有符合条件的候选');
 
       // 3) 逐只拉日线（380 根 ≈ 18 个月，可聚合出周线、月线）
+      /* 120日新高 × 最近60个观察点至少需要179根；磁盘快路只留130根，
+         必须声明最低根数，否则会拿短缓存当成完整历史（形态检测直接降级）。 */
       const tasks = cand.map((c) => async () => {
-        const bars = await S.dayKline(c.code, 380);
+        const bars = await S.dayKline(c.code, 380, 179);
         if (!bars || bars.length < 120) return null;
         const a = E.analyzeSwing(bars, c.code);   // 传 code：pbLimitBase 用板块判定带判涨停
         if (!a) return null;
@@ -2402,9 +2282,12 @@
   async function loadWatch() {
     const current=state.begin('watch');
     const list = YB.pf.watchList();
-    if (!list.length) { st.watch = { list: [], quotes: {}, rows: [], loaded: true }; return; }
-    /* 2026-11-28:15 秒复用窗口,与 loadPortfolio 同理(切 tab 不重复拉+重复渲染) */
-    if (st.watch && st.watch.loaded && Date.now() - (st.watchAt || 0) < 15000) return;
+    if (!list.length) { st.watch = { list: [], quotes: {}, rows: [], loaded: true }; st.watchAt = 0; return; }
+    /* 2026-11-28:15 秒复用窗口,与 loadPortfolio 同理(切 tab 不重复拉+重复渲染)。
+       但增删自选会改 list，必须先比对内容，否则刚加的票/刚删的行会被窗口挡住。 */
+    const unchanged = st.watch && Array.isArray(st.watch.list) &&
+      JSON.stringify(st.watch.list) === JSON.stringify(list);
+    if (st.watch && st.watch.loaded && unchanged && Date.now() - (st.watchAt || 0) < 15000) return;
     let quotes = {};
     try {
       quotes = await S.quotes(list.map(function (x) { return x.code; }));
@@ -2436,7 +2319,7 @@
       }
       const price = q.price || (inPool && inPool.price) || 0;
       return {
-        code: w.code, name: q.name || w.name || w.code,
+        code: w.code, name: q.name || w.name || w.code, ...E.membershipFields(inPool || memoMembership(w.code)),
         price: price,
         pct: q.pct != null ? q.pct : (inPool && inPool.pct) || 0,
         turnover: q.turnover || 0,
@@ -2730,7 +2613,12 @@
       asOf: E.cstDateStr(),
       executionProof: ref.minute && ref.quote ? E.executionProof(ref.minute, ref.quote, { asOf: E.cstDateStr(), stopPct: U.store.get('stopPct', 6) }) : null
     }));
-    if (A && poolItem && poolItem.industry) A.sector = sectorRankOf(c, poolItem.industry);
+    const membership=poolItem || memoMembership(c);
+    if (A && membership.industry) {
+      Object.assign(A, E.membershipFields(membership));
+      A.sector = sectorRankOf(c, E.primarySector(membership));
+      A.sectorMemberships = E.sectorNames(membership).map(n => sectorRankOf(c,n)).filter(Boolean);
+    }
     if (A) A.period = 'day';
     ref.analysis = A;
   }
@@ -2927,7 +2815,7 @@
       const view=$('#view');
       if(view && !document.getElementById('renderError'))view.insertAdjacentHTML('afterbegin',
         '<div id="renderError" class="notice" role="alert">当前页面更新失败，已保留原内容。'+
-        '<button class="btn" data-act="retryview">重试</button><button class="btn" data-nav="advanced">备份数据</button></div>');
+        '<button class="btn" data-act="retryview">重试</button><button class="btn" data-nav="data">备份数据</button></div>');
     }
   }
   function prepareSwing(){
@@ -3164,11 +3052,29 @@
     modal({ title: title, desc: desc, okText: '确定', danger: true, onOk: function () { onOk(); return true; } });
   }
 
+  let analysisExportBusy=false;
+  async function exportAnalysis(){
+    if(analysisExportBusy){UI.toast('分析包正在生成或保存，请稍候');return;}
+    analysisExportBusy=true;UI.toast('正在整理本机数据…');
+    try{
+      await new Promise(resolve=>setTimeout(resolve,0));
+      const stored={};U.store.keys().forEach(key=>{stored[key]=U.store.get(key,null);});
+      let backup=null,backupError='';try{backup=YB.backup.create();}catch(error){backupError=error.message;}
+      const quotes=Object.assign({},st.watch?.quotes||{},st.pfQuotes||{},st.decisionQuotes||{});
+      const pack=YB.exporter.build({exportedAt:Date.now(),appVersion:YB.update.current().name,stored,backup,backupError,storage:U.store.quota(),
+        session:{market:st.market,candidates:st.short?.list||[],quotes,holdings:st.pf||null,swing:st.swing||null,
+          diagnostics:{errors:U.errors,stateTrace:state.trace(),sources:YB.net.health,schema:S.schemaStat()},
+          pools:{limitUp:st.ztPool||[],broken:st.zbPool||[],hot:st.hotList||[],concepts:st.conceptBlocks||[]}}});
+      const result=await YB.backup.saveFile(pack.bytes,pack.name,'application/zip');
+      UI.toast(result.saved?'分析包已保存，可传到电脑解压分析':result.message||'已取消保存');
+    }catch(error){UI.toast('导出失败：'+error.message);U.reportError('分析导出',error);}
+    finally{analysisExportBusy=false;}
+  }
   function openBackup(action){
     const importing=action==='import';let prepared=null,generated='',busy=false;
     const dialog=modal({title:importing?'恢复本地备份':'导出全部个人数据',
       desc:importing?'先校验预览，再确认替换本机持仓、自选、设置和验证日志；行情缓存不导入。':
-        '包含持仓、交割单、自选、设置、复盘、判定账本及影子账户。可设至少8位口令加密；留空导出明文，请妥善保管。',
+        '包含持仓、交割单、自选、设置、复盘与判定账本。可设至少8位口令加密；留空导出明文，请妥善保管。',
       body:(importing?'<input class="input" id="backupFile" type="file" accept=".json,application/json">':'')+
         '<textarea class="input" id="backupText" rows="5" placeholder="'+(importing?'可选择文件或粘贴备份JSON':'生成后可复制完整备份')+'"></textarea>'+
         '<input class="input" id="backupPassword" type="password" autocomplete="new-password" placeholder="加密口令（可留空）">'+
@@ -3185,7 +3091,7 @@
         if(busy)return false;
         const text=el.querySelector('#backupText').value,password=el.querySelector('#backupPassword').value,status=el.querySelector('#backupStatus');
         if(importing&&prepared&&prepared.text===text&&prepared.password===password){
-          try{YB.backup.restore(prepared.data);state.invalidate();leaderLock=null;st.pf=null;st.pfQuotes=null;st.watchAt=0;st.kline=null;st.stack=[];st.market=null;st.short=null;st.lastMarketLoad=0;st.watch={list:[],quotes:{},rows:[],loaded:false};
+          try{YB.backup.restore(prepared.data);state.invalidate();leaderLock=null;lastSnapContent='';lastSnapWriteAt=0;st.pf=null;st.pfQuotes=null;st.watchAt=0;st.kline=null;st.stack=[];st.market=null;st.short=null;st.lastMarketLoad=0;st.watch={list:[],quotes:{},rows:[],loaded:false};
             U.Theme.apply();dialog.close();loadPortfolio(true);loadWatch().then(render);loadMarket(true);UI.toast('备份已完整恢复');}
           catch(error){status.textContent=error.message;}return false;
         }
@@ -3195,8 +3101,10 @@
             status.textContent='校验通过：持仓'+counts.positions+'只，交割单'+counts.closed+'笔，自选'+counts.watch+'只，判定账本'+counts.ledgers+'天。再次点击确认替换。';
             el.querySelector('[data-x="o"]').textContent='确认替换本机数据';
           }else{generated=result;el.querySelector('#backupText').value=result;
-            try{YB.backup.download(result,'yeren-backup-'+U.dateStr()+'.json');status.textContent='已发起下载；请核对文件，未保存时可复制JSON。';}
-            catch(e){status.textContent='下载不可用，可复制下方完整JSON。';}
+            status.textContent='请选择保存位置…';
+            return YB.backup.download(result,'yeren-backup-'+U.dateStr()+'.json').then(saved=>{
+              status.textContent=saved.saved?'备份已保存':saved.message||'已取消保存，可复制JSON';
+            });
           }
         }).catch(error=>{status.textContent=error.message;}).finally(()=>{busy=false;});return false;
       }});
@@ -3331,9 +3239,9 @@
     if (!p) return;
     const row = st.pf && st.pf.rows.filter((r) => r.id === id)[0];
     const defPrice = row && row.hasQuote ? row.price.toFixed(2) : Number(p.cost).toFixed(2);
-    // 默认卖一半，按 100 股取整（A 股最小交易单位）
+    // 默认卖一半，按 100 股取整（A 股最小交易单位）；不足 100 股时不能预填满仓
     const half = Math.floor((p.shares / 2) / 100) * 100;
-    const defQty = Math.max(100, Math.min(p.shares - 1, half || 100));
+    const defQty = Math.max(1, Math.min(p.shares - 1, half || 100));
 
     modal({
       title: '减仓 ' + p.name,
@@ -3383,6 +3291,7 @@
       if(t.closest('[data-act="retryview"]')){render();return;}
       const backupAction=t.closest('[data-backup]');
       if(backupAction && YB.backup){openBackup(backupAction.dataset.backup);return;}
+      if(t.closest('[data-export-analysis]')){exportAnalysis();return;}
       const moreList=t.closest('[data-list-more]');
       if(moreList){const key=moreList.dataset.listMore;if(['swingLimit','holdLimit','closedLimit'].includes(key))st[key]=(st[key]||40)+40;render();return;}
 
@@ -3397,10 +3306,12 @@
       if (moreEl) {
         const box = document.getElementById('excludedRows');
         if (box) {
-          const from=Number(moreEl.dataset.offset)||20;
-          box.insertAdjacentHTML('beforeend', UI.excludedRestHtml(st, from,20));
-          moreEl.dataset.offset=from+20;
-          if(!UI.excludedRestHtml(st,from+20,1))moreEl.remove();else moreEl.textContent='继续显示20只';
+          const from=Number(moreEl.dataset.offset)||st.excludedLimit||20;
+          /* 新行插在按钮之前，按钮始终留在列表底部。 */
+          moreEl.insertAdjacentHTML('beforebegin', UI.excludedRestHtml(st, from,20));
+          st.excludedLimit=from+20;
+          moreEl.dataset.offset=st.excludedLimit;
+          if(!UI.excludedRestHtml(st,st.excludedLimit,1))moreEl.remove();else moreEl.textContent='继续显示20只';
         }
         return;
       }
@@ -3534,53 +3445,6 @@
         return;
       }
 
-      /* 判定账本：复制最近一日，便于贴出来核对 */
-      const paperButton = t.closest('[data-shadow]');
-      if (paperButton && YB.shadow) {
-        const action = paperButton.dataset.shadow;
-        let account = YB.shadow.read(U.store);
-        let payload = { type: 'yeren-paper-export', exportedAt: Date.now(), account: account };
-        if (paperButton.dataset.shadowId) {
-          payload = YB.shadow.archived(U.store, paperButton.dataset.shadowId);
-          if (!payload) { UI.toast('未找到归档，请检查浏览器存储'); return; }
-          account = payload.account;
-        }
-        if (action === 'start' && !account) {
-          account = YB.shadow.create({ initialCash: U.store.get('capital', 100000), stopPct: U.store.get('stopPct', 6) },
-            { modelHash: shadowModelHash(), at: Date.now() });
-          if (!YB.shadow.save(U.store, account)) { UI.toast('影子账户保存失败，未开始持久记录'); return; }
-          UI.toast('影子验证已启用，仅模拟资金；请在交易时段保持应用打开');
-          loadMarket(true);
-        } else if (action === 'restart' && account) {
-          modal({ title: '归档当前实验并另启？', desc: '完整保留当前日志；未退出持仓按待核对状态截止，不假定卖出。新实验用独立模拟现金，收益不拼接。',
-            okText: '归档并另启', onOk: function () {
-              if (shadowBusy) { UI.toast('正在记录观察，请稍后再试'); return false; }
-              const result = YB.shadow.restart(U.store,
-                { initialCash: U.store.get('capital', 100000), stopPct: U.store.get('stopPct', 6) },
-                { modelHash: shadowModelHash(), at: Date.now() });
-              UI.toast(result.reason); render();
-              if (result.ok) loadMarket(true);
-              return result.ok;
-            } }); return;
-        } else if (action === 'sync' && account) {
-          refreshDecisionContext().then(render).catch(() => UI.toast('影子报价更新失败'));
-        } else if (action === 'export' && account) {
-          const text = JSON.stringify(payload, null, 2);
-          try {
-            const blob = new Blob([text], { type: 'application/json' });
-            const url = URL.createObjectURL(blob), a = document.createElement('a');
-            a.href = url; a.download = account.id + '.json'; document.body.appendChild(a); a.click();
-            document.body.removeChild(a); setTimeout(() => URL.revokeObjectURL(url), 1000);
-            UI.toast('已发起影子日志下载；若WebView未保存，可复制JSON');
-          } catch (e) { UI.toast('下载不可用，请点复制JSON'); }
-        } else if (action === 'copy' && account) {
-          let done = false;
-          try { const ta = document.createElement('textarea'); ta.value = JSON.stringify(payload);
-            document.body.appendChild(ta); ta.select(); done = document.execCommand('copy'); document.body.removeChild(ta); } catch (e) {}
-          UI.toast(done ? '已复制完整影子日志JSON' : '复制未成功，请使用浏览器下载');
-        }
-        render(); return;
-      }
       const lgrEl = t.closest('[data-ledger-copy]');
       if (lgrEl && YB.ledger) {
         const rec = YB.ledger.latest();
@@ -3597,7 +3461,7 @@
           ok = document.execCommand('copy');
           document.body.removeChild(ta);
         } catch (e) { ok = false; }
-        UI.toast(ok ? '已复制 ' + rec.date + ' 的账本' : '复制失败，可到「高级」导出');
+        UI.toast(ok ? '已复制 ' + rec.date + ' 的账本' : '复制失败，可到「导出与备份」导出');
         return;
       }
 
@@ -3663,36 +3527,6 @@
 
       // 添加持仓
       if (t.closest('#btnAddPos')) { openPosForm(null); return; }
-
-      // 刷新间隔
-      const rs = t.closest('[data-refresh-sec]');
-      if (rs) {
-        U.store.set('refreshSec', parseInt(rs.dataset.refreshSec, 10) || 30);
-        render();
-        return;
-      }
-
-      // 更新通道：保存 / 恢复默认
-      if (t.closest('[data-act="saveubase"]')) {
-        const el = document.getElementById('fUpdateBase');
-        const v = el ? el.value.trim() : '';
-        if (v && !/^https:\/\/\S+$/i.test(v)) {
-          UI.toast('只支持 https 开头的目录地址');
-          return;
-        }
-        if (v) U.store.set('updateBase', v); else U.store.del('updateBase');
-        const now = (YB.update && YB.update.reloadSources) ? YB.update.reloadSources() : '';
-        UI.toast(now ? '已切到自定义通道' : '已恢复内置通道');
-        render();
-        return;
-      }
-      if (t.closest('[data-act="clearubase"]')) {
-        U.store.del('updateBase');
-        if (YB.update && YB.update.reloadSources) YB.update.reloadSources();
-        UI.toast('已恢复内置通道');
-        render();
-        return;
-      }
 
       // 刷新
       if (t.closest('#btnRefresh')) {
@@ -3793,15 +3627,6 @@
         return;
       }
 
-      const sp = t.closest('[data-srcpref]');
-      if (sp) {
-        U.store.set('sourcePref', sp.dataset.srcpref);
-        YB.net.clearCache();
-        render();
-        loadMarket(true);
-        return;
-      }
-
       // 开关
       const tg = t.closest('[data-toggle]');
       if (tg) {
@@ -3827,29 +3652,10 @@
           UI.toast('行情缓存已清空');
           return;
         }
-        if (act === 'clearhist') {
-          confirmModal('清空复盘记录？', '会删除全部每日情绪快照，不影响持仓。', function () {
-            U.store.del('hist');
-            render();
-            UI.toast('复盘记录已清空');
-          });
-          return;
-        }
-        if (act === 'clearpos') {
-          confirmModal('清空持仓与交割单？', '所有持仓记录和已实现盈亏都会被删除，无法恢复。', function () {
-            YB.pf.reset();
-            state.invalidate();
-            st.pf = null;
-            st.pfQuotes = null;
-            loadPortfolio(true);
-            UI.toast('已清空');
-          });
-          return;
-        }
         if (act === 'resetall') {
-          confirmModal('重置全部设置与数据？', '主题、参数、持仓、复盘及影子验证日志都会删除，无法撤销。请先导出影子日志。', function () {
+          confirmModal('重置全部设置与数据？', '主题、参数、持仓与复盘都会删除，无法撤销。', function () {
             if(!U.clearData()){UI.toast('重置未完成，请先导出备份并检查存储权限');return;}
-            state.invalidate();leaderLock=null;st.market=null;st.short=null;st.watchAt=0;st.watch={list:[],quotes:{},rows:[],loaded:false};
+            state.invalidate();leaderLock=null;lastSnapContent='';lastSnapWriteAt=0;st.market=null;st.short=null;st.watchAt=0;st.watch={list:[],quotes:{},rows:[],loaded:false};
             st.stack = [];
             st.pf = null;
             st.pfQuotes = null;
@@ -3859,6 +3665,9 @@
             UI.toast('已重置');
           });
           return;
+        }
+        if (act === 'stop') {
+          askNumber('计划止损（%）', U.store.get('stopPct',6), value=>{U.store.set('stopPct',U.clamp(value,1,20));recomputePf();render();});return;
         }
         if (act === 'capital') {
           askNumber('总资金（元）', U.store.get('capital', 100000), function (v) {
@@ -4045,7 +3854,32 @@
   /* ---------------------------------------------------------
    * 启动
    * ------------------------------------------------------- */
+  /* 影子验证已移除：启动时清掉旧版本遗留的模拟账户/归档，避免它们继续占存储。
+     只按数据结构识别，不依赖已删除的模块常量。 */
+  function isLegacyShadowValue(v) {
+    if (!v || typeof v !== 'object') return false;
+    if (!Array.isArray(v) && typeof v.version === 'string' && v.version.indexOf('shadow-') === 0 && Array.isArray(v.journal)) return true;
+    if (!Array.isArray(v) && v.type === 'yeren-paper-export' && v.account) return true;
+    return Array.isArray(v) && v.length > 0 && v.every(function (x) {
+      return x && typeof x.id === 'string' && typeof x.seal === 'string' && 'openPositions' in x;
+    });
+  }
+  function purgeLegacyShadowData() {
+    let n = 0;
+    try {
+      /* 已知数据/缓存不做解析，避免启动时把整库 K 线读一遍；影子键在旧版本里
+         是独立命名空间，属于“未知键”分支。 */
+      const known = /^(?:kline\.|pool\.|ths\.blocks\.|snap\.|swing\.cache$|hot\.disk$|conceptSticky$|phase\.lock$|emotion\.phaseLock$|leaderLock$|risk\.anchors$|closeRefresh$|updateMeta$|updateSkip$|updateNoticeAt$|theme$|capital$|stopPct$|refreshSec$|autoRefresh$|sourcePref$|checks$|feerate$|updateBase$|positions$|closed$|watch$|hist$|ledger\.)/;
+      U.store.keys().forEach(function (k) {
+        if (known.test(k)) return;
+        try { if (isLegacyShadowValue(U.store.get(k, null))) { U.store.del(k); n++; } } catch (e) {}
+      });
+    } catch (e) {}
+    return n;
+  }
+
   function boot() {
+    purgeLegacyShadowData();
     U.store.recover();
     U.Theme.init();
     // 安卓壳的留白：推送丢失时主动拉一次
@@ -4104,7 +3938,7 @@
     // 一天最多提示一次，没有更新就什么也不说。
     setTimeout(silentUpdateCheck, 8000);
 
-    // 自动刷新：间隔可在「设置 → 高级」里改，用 1 秒 tick 判断更灵活
+    // 自动刷新：固定30秒，设置页仅保留开启/关闭。
     let lastAuto = 0;
     setInterval(function () {
       // 收盘后补拉一次最终数据（涨停池定稿、收盘价），之后不再刷新
@@ -4112,11 +3946,9 @@
 
       if (!U.store.get('autoRefresh', true)) return;
       if (!U.isTrading()) return;
-      const sec = (U.store.get('refreshSec', 30) || 30) * 1000;
+      const sec = 30000;
       if (Date.now() - lastAuto < sec) return;
-      const paper = YB.shadow && YB.shadow.read(U.store);
-      if (paper && paper.status === 'running') { lastAuto = Date.now(); loadMarket(); }
-      else if (st.tab === 'market') { lastAuto = Date.now(); loadMarket(); }
+      if (st.tab === 'market') { lastAuto = Date.now(); loadMarket(); }
       else if (st.tab === 'portfolio') { lastAuto = Date.now(); loadPortfolio(); }
     }, 1000);
 
@@ -4154,7 +3986,7 @@
     boot();
   }
 
-  YB.app = { st, stateTrace:state.trace, render, loadPortfolio, loadMarket, scanSwing, switchTab, saveSnapshot, restoreSnapshot, refreshLeader, enrichTails, shadowCheck, loadWatch, recordLedger, buildLedgerRecord, fixWeakLeader, stampIdentityTags, IDENTITY_TAGS, pickCompanion, pickSiege, holdLeader, openSector, openLadder, openKline, refreshUpdateView, conceptBridgeFrom, bridgedExtras, nestedFromBlocks, industryMemoFrom, finalistEntries, trendGatePick, trendGateCandidates, captureRiskAnchors, refreshDecisionContext, decisionContext, shadowModelHash, trendGateMemoReset: function () { trendGateMemo = null; } };
+  YB.app = { st, exportAnalysis, stateTrace:state.trace, render, loadPortfolio, loadMarket, scanSwing, switchTab, saveSnapshot, restoreSnapshot, refreshLeader, enrichTails, sourceCheck, loadWatch, recordLedger, buildLedgerRecord, fixWeakLeader, stampIdentityTags, IDENTITY_TAGS, pickCompanion, pickSiege, holdLeader, openSector, openLadder, openKline, refreshUpdateView, conceptBridgeFrom, bridgedExtras, nestedFromBlocks, industryMemoFrom, assignConcepts, restoreConcepts, stickyMap, finalistEntries, trendGatePick, trendGateCandidates, captureRiskAnchors, refreshDecisionContext, decisionContext, trendGateMemoReset: function () { trendGateMemo = null; } };
 })(window.YB);
 
 /* ============================================================
@@ -4164,7 +3996,10 @@
  * ============================================================ */
 setTimeout(function () {
   const inject = function (i) {
-    if (i > 3) return;
+    /* 分片数由生成脚本写在第一片；没有该常量时按现行 3 片。旧实现固定
+       探测到第 4 片，每次启动都白打一次 404。 */
+    const total = window.KLINES_BUNDLE_COUNT || 3;
+    if (i > total) return;
     const kbs = document.createElement('script');
     kbs.src = 'js/klines-bundle-' + i + '.js';
     kbs.async = true;

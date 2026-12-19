@@ -115,11 +115,15 @@
     const hit = cache.get(key);
     if (hit && now - hit.at < ttl) { cacheStats.hit++; return hit.p; }
     cacheStats.miss++;
+    /* 慢请求可能在 TTL 过期后才返回；只有仍持有该条目的那次请求才能写入或删除，
+       否则旧结果会覆盖后来已经刷新的新值，或旧失败把新请求的在飞缓存删掉。 */
+    const entry = { at: now, p: null };
     const p = Promise.resolve().then(producer).then(
-      (v) => { cache.set(key, { at: Date.now(), p: Promise.resolve(v) }); return v; },
-      (e) => { cache.delete(key); throw e; }
+      (v) => { if (cache.get(key) === entry) cache.set(key, { at: Date.now(), p: Promise.resolve(v) }); return v; },
+      (e) => { if (cache.get(key) === entry) cache.delete(key); throw e; }
     );
-    cache.set(key, { at: now, p: p });
+    entry.p = p;
+    cache.set(key, entry);
     return p;
   }
   function clearCache(prefix) {

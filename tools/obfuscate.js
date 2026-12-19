@@ -77,13 +77,6 @@ if (fs.existsSync(dst)) {
 fs.mkdirSync(dst, { recursive: true });
 
 const files = walk(src, []);
-const modelDigest = crypto.createHash('sha256');
-files.filter(f=>/\.js$/i.test(f)).sort().forEach(f=>{
-  modelDigest.update(path.relative(src,f).replace(/\\/g,'/'));modelDigest.update(fs.readFileSync(f));
-});
-const sourceModelHash = modelDigest.digest('hex');
-const simulatorFile=path.join(src,'js','shadow.js');
-const sourceSimulatorHash=fs.existsSync(simulatorFile)?require(simulatorFile).fingerprint():null;
 let jsCount = 0, before = 0, after = 0;
 
 files.forEach((f) => {
@@ -97,10 +90,7 @@ files.forEach((f) => {
   }
 
   let code = fs.readFileSync(f, 'utf8');
-  if (rel.replace(/\\/g,'/')==='js/shadow.js' && sourceSimulatorHash)
-    code=code.replace("const SIMULATOR_BUILD_FINGERPRINT = '';",'const SIMULATOR_BUILD_FINGERPRINT = '+JSON.stringify(sourceSimulatorHash)+';');
   if (rel.replace(/\\/g,'/')==='js/app.js')
-    code=code.replace("const SHADOW_MODEL_BUILD = '';",'const SHADOW_MODEL_BUILD = '+JSON.stringify(sourceModelHash)+';');
   before += Buffer.byteLength(code);
   let out;
   try {

@@ -1,12 +1,32 @@
 /* Portable user data only. Quotes and regenerable caches are deliberately excluded. */
 (function (YB) {
   'use strict';
-  if(YB.require)YB.require('backup',['util','shadow']);
-  const U=YB.util,S=YB.shadow,MAX=12*1024*1024;
+  if(YB.require)YB.require('backup',['util']);
+  const U=YB.util,MAX=12*1024*1024;
   const SETTINGS=['theme','capital','stopPct','refreshSec','autoRefresh','sourcePref','checks','feerate','updateBase',
     'phase.lock','emotion.phaseLock','risk.anchors','leaderLock'];
-  function owned(k){return SETTINGS.includes(k)||['positions','closed','watch','hist'].includes(k)||/^ledger\.(?:\d{8}|\d{4}-\d{2}-\d{2})$/.test(k)||
-    k===S.KEY||k===S.KEY+'.archives'||k.startsWith(S.KEY+'.archive.');}
+  function owned(k){return SETTINGS.includes(k)||['positions','closed','watch','hist'].includes(k)||/^ledger\.(?:\d{8}|\d{4}-\d{2}-\d{2})$/.test(k);}
+  /* 备份完整性沿用旧版 FNV32 口径，保证升级前导出的备份仍可校验。 */
+  function canonical(x){
+    if(Array.isArray(x))return '['+x.map(canonical).join(',')+']';
+    if(x&&typeof x==='object')return '{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+canonical(x[k])).join(',')+'}';
+    return JSON.stringify(x);
+  }
+  function hash(x){const text=typeof x==='string'?x:canonical(x);let h=2166136261;
+    for(let i=0;i<text.length;i++)h=Math.imul(h^text.charCodeAt(i),16777619);
+    return (h>>>0).toString(16).padStart(8,'0');}
+  function legacyShadowValue(v){
+    if(!v||typeof v!=='object')return false;
+    if(!Array.isArray(v)&&typeof v.version==='string'&&v.version.indexOf('shadow-')===0&&Array.isArray(v.journal))return true;
+    if(!Array.isArray(v)&&v.type==='yeren-paper-export'&&v.account)return true;
+    return Array.isArray(v)&&v.length>0&&v.every(x=>x&&typeof x.id==='string'&&typeof x.seal==='string'&&'openPositions'in x);
+  }
+  /* 旧备份可能带影子账户；当前版本不再支持该功能，校验总和后丢弃这些项。 */
+  function stripLegacyShadow(entries){
+    if(!entries||typeof entries!=='object'||Array.isArray(entries))return entries;
+    Object.keys(entries).forEach(k=>{if(legacyShadowValue(entries[k]))delete entries[k];});
+    return entries;
+  }
   function sane(value,depth){
     if(depth>30)throw Error('备份层级过深');
     if(value && typeof value==='object')Object.keys(value).forEach(k=>{
@@ -42,33 +62,27 @@
     for(const k of Object.keys(entries)){
       if(k==='hist'&&(!entries[k]||Array.isArray(entries[k])||typeof entries[k]!=='object'))throw Error('复盘结构不正确');
       if(/^ledger\./.test(k)&&(!entries[k]||entries[k].date!==k.slice(7)))throw Error('判定账本日期不一致');
-      if(k===S.KEY&&!S.verify(entries[k]).ok)throw Error('影子日志校验未通过');
-      if(k.startsWith(S.KEY+'.archive.')&&(!entries[k]||!S.verify(entries[k].account).ok))throw Error('影子归档校验未通过');
-      if(k===S.KEY+'.archives'&&!Array.isArray(entries[k]))throw Error('影子归档目录不正确');
-    }
-    for(const row of entries[S.KEY+'.archives']||[]){
-      if(!row||typeof row.id!=='string'||row.id.length>160||!entries[S.KEY+'.archive.'+row.id]||entries[S.KEY+'.archive.'+row.id].account.id!==row.id)throw Error('影子归档目录与日志不对应');
     }
     return entries;
   }
   function create(){
-    const entries={};U.store.keys().filter(owned).forEach(k=>{entries[k]=U.store.get(k,null);});
-    validate(entries);
-    return {type:'yeren-user-backup',version:1,createdAt:Date.now(),entries,checksum:S.hash(entries)};
+    const entries={};U.store.keys().filter(owned).forEach(k=>{const value=U.store.get(k,null);if(value!==null)entries[k]=value;});
+    stripLegacyShadow(entries);validate(entries);
+    return {type:'yeren-user-backup',version:1,createdAt:Date.now(),entries,checksum:hash(entries)};
   }
   function inspect(data){
-    if(!data||data.type!=='yeren-user-backup'||data.version!==1||S.hash(data.entries)!==data.checksum)throw Error('备份版本或完整性校验失败');
-    validate(data.entries);
+    if(!data||data.type!=='yeren-user-backup'||data.version!==1||hash(data.entries)!==data.checksum)throw Error('备份版本或完整性校验失败');
+    stripLegacyShadow(data.entries);validate(data.entries);
     return {positions:(data.entries.positions||[]).length,closed:(data.entries.closed||[]).length,watch:(data.entries.watch||[]).length,
-      ledgers:Object.keys(data.entries).filter(k=>/^ledger\./.test(k)).length,shadow:!!data.entries[S.KEY],createdAt:data.createdAt};
+      ledgers:Object.keys(data.entries).filter(k=>/^ledger\./.test(k)).length,createdAt:data.createdAt};
   }
   function restore(data){
-    inspect(data);
+    const summary=inspect(data);
     const remove=U.store.keys().filter(k=>(owned(k)&&!(k in data.entries))||/^(?:snap\.|swing\.cache$|hot\.disk$|closeRefresh$)/.test(k));
     if(!U.store.batch(data.entries,remove))throw Error('备份尚未持久保存，原数据未替换；请释放空间后重试');
-    return inspect(data);
+    return summary;
   }
-  function base64(bytes){let text='';for(let i=0;i<bytes.length;i++)text+=String.fromCharCode(bytes[i]);return btoa(text);}
+  function base64(bytes){let text='';for(let i=0;i<bytes.length;i+=8192)text+=String.fromCharCode.apply(null,bytes.subarray(i,i+8192));return btoa(text);}
   function bytes(text){return Uint8Array.from(atob(text),c=>c.charCodeAt(0));}
   async function key(password,salt){
     if(!window.crypto?.subtle)throw Error('当前环境不支持安全加密，请使用支持Web Crypto的浏览器或系统WebView');
@@ -76,7 +90,7 @@
     return window.crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:210000,hash:'SHA-256'},material,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
   }
   async function encode(password){
-    const data=create(),plain=JSON.stringify(data);if(plain.length>MAX)throw Error('备份超过12MB，请分别导出影子实验日志后再备份');
+    const data=create(),plain=JSON.stringify(data);if(plain.length>MAX)throw Error('备份超过12MB，请先清理行情缓存后重试');
     if(!password)return plain;
     if(password.length<8)throw Error('加密口令至少8个字符');
     if(!window.crypto?.subtle)throw Error('当前环境不支持安全加密，请使用支持Web Crypto的浏览器或系统WebView');
@@ -96,9 +110,28 @@
     }
     inspect(data);return data;
   }
-  function download(text,name){
-    const url=URL.createObjectURL(new Blob([text],{type:'application/json'})),a=document.createElement('a');
-    a.href=url;a.download=name;document.body.appendChild(a);a.click();document.body.removeChild(a);setTimeout(()=>URL.revokeObjectURL(url),1000);
+  const saves=new Map();let saveSeq=0;
+  if(typeof window!=='undefined')window.__ybFileSaved=function(id,ok,message,token){
+    if(!window.__ybBridgeToken||token!==window.__ybBridgeToken)return;
+    const pending=saves.get(id);if(!pending)return;saves.delete(id);pending.resolve({saved:!!ok,message,native:true});
+  };
+  function saveFile(bytes,name,mime){
+    if(!/^[a-zA-Z0-9._-]{1,120}$/.test(name)||!['application/json','application/zip'].includes(mime))return Promise.reject(Error('不支持的导出文件名或格式'));
+    if(!(bytes instanceof Uint8Array)||bytes.length>32*1024*1024)return Promise.reject(Error('导出文件超过32MB或格式不正确'));
+    if(window.AndroidBridge&&typeof window.AndroidBridge.saveFile==='function'){
+      return new Promise((resolve,reject)=>{
+        const id='export-'+Date.now()+'-'+(++saveSeq);saves.set(id,{resolve,reject});
+        try{if(!window.AndroidBridge.saveFile(name,mime,base64(bytes),id,window.__ybBridgeToken||''))throw Error('另一个文件正在保存，或保存接口尚未就绪，请稍后重试');}
+        catch(error){saves.delete(id);reject(error);}
+      });
+    }
+    if(window.AndroidBridge)return Promise.reject(Error('当前安装包尚不支持文件保存，请更新到包含导出功能的新安装包'));
+    try{
+      const url=URL.createObjectURL(new Blob([bytes],{type:mime})),a=document.createElement('a');
+      a.href=url;a.download=name;document.body.appendChild(a);a.click();document.body.removeChild(a);setTimeout(()=>URL.revokeObjectURL(url),1000);
+      return Promise.resolve({saved:false,native:false,message:'已发起浏览器下载，请在下载列表核对文件'});
+    }catch(error){return Promise.reject(error);}
   }
-  YB.backup={create,inspect,restore,encode,decode,download};
+  function download(text,name){return saveFile(new TextEncoder().encode(text),name,'application/json');}
+  YB.backup={create,inspect,restore,encode,decode,download,saveFile};
 })(window.YB);

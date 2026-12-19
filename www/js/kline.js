@@ -179,7 +179,7 @@
       W: W, H: H, plotW: plotW, n: n, from: from, visible: visible, cw: cw,
       mainTop: PAD_T, mainH: mainH, volH: volH,
       volTop: PAD_T + mainH + GAP,
-      top: top, bot: bot, bars: bars,
+      top: top, bot: bot, bars: bars, padR: padR,
       px: PAD_L,
       right: PAD_L + plotW
     };
@@ -344,7 +344,7 @@
     lastLayout.volBase=volBase;lastLayout.axisY=axisY;
     for (let k = 0; k < labelCount; k++) {
       const i = from + Math.round((visible - 1) * k / (labelCount - 1));
-      const d = (bars[i] && bars[i].date) || '';
+      const d = String((bars[i] && bars[i].date) || '').replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
       const short = o.axisFormat === 'month' || o.axisFormat === 'week'
         ? d.slice(2, 7).replace('-', '/') : d.slice(5);
       let tx = cx(i);
@@ -364,7 +364,9 @@
   }
   function drawCross(ctx,bars,o,pal,L){
     const {W,H,plotW,n,from,cw,mainH,top,bot,volBase,axisY}=L;
+    const padR = L.padR || PAD_R;
     const cx=i=>PAD_L+(i-from+.5)*cw,py=p=>PAD_T+(top-p)/(top-bot)*mainH;
+    const normDate = d => String(d || '').replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
     /* ---- 十字光标 ---- */
     if (o.cross != null && o.cross >= from && o.cross < n) {
       const i = o.cross;
@@ -387,11 +389,11 @@
       ctx.setLineDash([]);
       ctx.globalAlpha = 1;
 
-      // 右轴价格气泡
-      const label = fmtNum(b.close, 2);
+      // 右轴价格气泡（宽度用自适应的 padR，1000 以上的价格不会被裁掉）
+      const label = fmtNum(b.close, b.close >= 100 ? 1 : 2);
       const tw = ctx.measureText(label).width + 10;
-      const bx = W - Math.min(tw, PAD_R - 4);
-      const bwid = Math.min(tw, PAD_R - 4);
+      const bwid = Math.min(tw, padR - 4);
+      const bx = W - bwid;
       ctx.fillStyle = pal.text2;
       roundRect(ctx, bx, yPrice - 8, bwid, 16, 3);
       ctx.fill();
@@ -405,7 +407,7 @@
       const chg = prevB.close > 0 ? (b.close / prevB.close - 1) * 100 : 0;
       ctx.font = '9.5px ui-monospace, Menlo, monospace';
       ctx.textAlign = 'left';
-      const dateTxt = b.date || '';
+      const dateTxt = normDate(b.date);
       const chgTxt = (chg >= 0 ? '+' : '') + chg.toFixed(2) + '%';
       const l2 = '开' + fmtNum(b.open, 2) + ' 高' + fmtNum(b.high, 2) +
         ' 低' + fmtNum(b.low, 2) + ' 收' + fmtNum(b.close, 2) +
@@ -425,7 +427,7 @@
       ctx.font = '10px ui-monospace, Menlo, monospace';
 
       // 底部日期气泡
-      const dlabel = b.date || '';
+      const dlabel = normDate(b.date);
       const dw = ctx.measureText(dlabel).width + 10;
       const dx = Math.max(PAD_L, Math.min(x - dw / 2, PAD_L + plotW - dw));
       const dy = axisY - 7;
@@ -554,9 +556,15 @@
     canvas.addEventListener('touchcancel', onEnd);
 
     // 鼠标：方便在电脑上预览
+    let mouseDownIndex = null, mousePinned = false;
     function onMouseDown(ev) {
       const i = indexAt(toLocal(ev.clientX),canvas);
       if (i == null) return;
+      /* 第二次点同一根 = 取消光标；单击保留十字光标（旧实现 mouseup 立即清空，
+         电脑预览里永远看不到光标）。 */
+      mouseDownIndex = i;
+      mousePinned = (idx === i);
+      if (mousePinned) return;
       idx = i; repaint(); if (cb) cb(bars[i], i);
     }
     function onMouseMove(ev) {
@@ -565,7 +573,13 @@
       if (i == null || i === idx) return;
       idx = i; repaint(); if (cb) cb(bars[i], i);
     }
-    function onMouseUp() { onEnd(); }
+    function onMouseUp() {
+      const wasClick = mouseDownIndex != null && idx === mouseDownIndex;
+      mouseDownIndex = null;
+      if (wasClick && mousePinned) {
+        mousePinned = false; idx = null; repaint(); if (cb) cb(null, -1);
+      }
+    }
     canvas.addEventListener('mousedown', onMouseDown);
     canvas.addEventListener('mousemove', onMouseMove);
     window.addEventListener('mouseup', onMouseUp);

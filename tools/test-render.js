@@ -34,7 +34,7 @@ global.getComputedStyle = () => ({ getPropertyValue: () => '' });
 global.localStorage = undefined;
 
 const web = path.resolve(__dirname, '..', 'www', 'js');
-['util.js', 'net.js', 'sources.js', 'engine.js', 'shadow.js', 'backup.js', 'portfolio.js', 'kline.js', 'ui.js', 'update.js'].forEach((f) => require(path.join(web, f)));
+['util.js', 'net.js', 'sources.js', 'engine.js', 'backup.js', 'export.js', 'portfolio.js', 'kline.js', 'ui.js', 'update.js'].forEach((f) => require(path.join(web, f)));
 
 const YB = global.window.YB;
 const E = YB.engine;
@@ -327,21 +327,21 @@ checkHtml('自选空态', UI.renderPortfolio({ pfTab: 'watch', watch: { rows: []
 ok('自选未加载时显示取数中', UI.renderPortfolio({ pfTab: 'watch', watch: { rows: [], loaded: false } }).indexOf('正在获取自选行情') >= 0);
 
 console.log('\n· 设置二级页');
-['datasource', 'advanced', 'about'].forEach(function (n) {
+['data', 'advanced', 'about'].forEach(function (n) {
   checkHtml('二级页 ' + n, UI.renderSettingsSub({ stack: [{ name: n }], market: st.market }));
 });
 const advHtml = UI.renderSettingsSub({ stack: [{ name: 'advanced' }], market: st.market });
-ok('高级页有更新通道入口（可切自建源）',
-  advHtml.indexOf('更新通道') >= 0 && advHtml.indexOf('fUpdateBase') >= 0);
+ok('常用设置移除更新通道和刷新频率选项',
+  !advHtml.includes('fUpdateBase')&&!advHtml.includes('data-refresh-sec')&&advHtml.includes('自动刷新'));
 checkHtml('设置主页', UI.renderSettings(st));
 const settingsHtml = UI.renderSettings(st);
-ok('设置主页有 5 个二级入口（风控与纪律/数据源/高级/更新/关于）',
+ok('我的页保留5个直接入口并突出电脑分析导出',
   (settingsHtml.match(/data-nav="/g) || []).length === 5,
   (settingsHtml.match(/data-nav="/g) || []).length);
 ok('设置页含软件更新入口', settingsHtml.indexOf('软件更新') >= 0);
-ok('设置页显示真实版本号而非 v1.0',
-  /野人量化 v[\d.]+/.test(settingsHtml) && settingsHtml.indexOf('野人量化 v1.0') < 0,
-  (settingsHtml.match(/野人量化 v[\d.]*/) || [])[0]);
+ok('软件更新入口显示真实版本号',
+  settingsHtml.indexOf('v' + YB.update.current().name) >= 0 && settingsHtml.indexOf('v1.0') < 0,
+  (settingsHtml.match(/v[\d.]+/) || [])[0]);
 
 console.log('\n· 个股页（极简布局）');
 {
@@ -672,32 +672,14 @@ const tailHtml = UI.renderMarket(Object.assign({}, st, {
       text: '尾盘投河 -2.9%，收在均价下', tail: -2.9 }]
   })
 }));
-const dsHtml = UI.renderDataSourcePage({ market: { conceptMode: true, degraded: false } });
-ok('数据源页列出同花顺', dsHtml.indexOf('同花顺') >= 0);
-ok('数据源页给出当前口径（板块归类走同花顺概念）',
-  dsHtml.indexOf('同花顺概念') >= 0, dsHtml.indexOf('同花顺概念'));
-const dsHtmlX = UI.renderDataSourcePage({ market: { conceptMode: true,
-  xcheck: { east: 55, ths: 90, diff: 35, tol: 3, flag: true,
-    text: '东财 55 / 同花顺 90（差 +35）' } } });
-ok('家数对账异常时明确提示可能漏票',
-  dsHtmlX.indexOf('家数对账') >= 0 && dsHtmlX.indexOf('漏票') >= 0);
-
-const dsHtml2 = UI.renderDataSourcePage({ market: { conceptMode: false } });
-ok('概念没取到时说明会退回东财行业', dsHtml2.indexOf('东财行业') >= 0);
-
-/* 管线自测行措辞（2026-11-28）：「等待补挂」只允许出现在还可能等到的时候——
-   同花顺真失败（超时未回且未补挂）要明说已退行业口径，不挂着假希望 */
-const dsLate = UI.renderDataSourcePage({ market: { conceptMode: true,
-  conceptStats: { at: Date.now(), coverage: 0.8, budgetMiss: true, lateMs: 2100 } } });
-ok('管线自测:迟到补挂有明确措辞', dsLate.indexOf('已补挂') >= 0);
-const dsWait = UI.renderDataSourcePage({ market: { conceptMode: false,
-  conceptStats: { at: Date.now(), coverage: 0, budgetMiss: true, lateMs: null } } });
-ok('管线自测:预算未赶上且在等待窗口内 → 显示等待补挂',
-  dsWait.indexOf('等待补挂') >= 0);
-const dsFail = UI.renderDataSourcePage({ market: { conceptMode: false,
-  conceptStats: { at: Date.now() - 60000, coverage: 0, budgetMiss: true, lateMs: null } } });
-ok('管线自测:同花顺真失败时不再挂「等待补挂」（明说已退行业口径）',
-  dsFail.indexOf('已按东财行业出图') >= 0 && dsFail.indexOf('等待补挂') < 0);
+const dsHtml=UI.renderDataPage(st);
+ok('分析导出入口显示CSV和原始JSON范围',dsHtml.includes('导出电脑分析包')&&dsHtml.includes('原始JSON'));
+ok('导出页保留备份恢复两个操作',dsHtml.includes('data-backup="export"')&&dsHtml.includes('data-backup="import"'));
+ok('我的页不再显示数据源和高级调试入口',!settingsHtml.includes('data-nav="datasource"')&&!settingsHtml.includes('>高级<'));
+ok('删除数据操作默认收起',dsHtml.includes('<details')&&dsHtml.indexOf('重置本机数据')>dsHtml.indexOf('<summary'));
+ok('设置保留资金止损和费率',advHtml.includes('总资金')&&advHtml.includes('计划止损')&&advHtml.includes('交易费率'));
+ok('设置只保留常用外观和刷新开关',advHtml.includes('外观')&&!advHtml.includes('缓存命中率')&&!advHtml.includes('入口数据校验'));
+ok('移除费率长例子和危险多重清空按钮',!advHtml.includes('20.94')&&!advHtml.includes('data-act="clearpos"')&&!advHtml.includes('data-act="clearhist"'));
 
 ok('市场页提示炸板股的尾盘投河',
   tailHtml.indexOf('尾盘投河') >= 0 && tailHtml.indexOf('冰山冷热') >= 0);
@@ -706,7 +688,8 @@ ok('深度读数展开后仍能看到资金去向', deepHtml.indexOf('涨停吸�
 ok('量能缩量时不用「温和」作主标签', marketHtml.indexOf('温和') < 0);
 
 const picksHtml = UI.renderPicks(st);
-ok('选股页含龙一标签', picksHtml.indexOf('龙一') >= 0);
+ok('选股页含龙一标签', UI.renderPicks({ ...st, pickTab: 'short',
+  short: { ...st.short, list: [{ ...st.short.list[0], tags: ['龙一', '主线'] }] } }).indexOf('龙一') >= 0);
 ok('选股页含 ST 否决提示', picksHtml.indexOf('ST') >= 0);
 
 const riskHtml = UI.renderRisk(st);
@@ -790,7 +773,9 @@ console.log('\n· 核心受损与可成交性');
   ok('列表拒绝给核心受损时正数新增额度', UI.renderPicks(state).includes('暂停新增'));
   delete m.anchorRisk; delete m.premiumState;
   const lockedHtml = UI.renderPicks(state);
-  ok('一字高分候选显示等待成交机会', UI.renderPicks(state).includes('等待成交机会'));
+  ok('一字高分候选只显示短标记，不逐行重复整句',
+    lockedHtml.includes('一字，等开板') && !lockedHtml.includes('报价时点或日内价格范围未确认') &&
+    (lockedHtml.match(/封板中，等开板/g) || []).length === 0, lockedHtml.includes('等开板'));
   m.mainlineMap = { 算力: { isMainline: true, featureCount: 4, breadth: { pct: -2, pause: true } } };
   m.sectors = [{ name: '算力', count: 10, leader: { name: '高标' } }];
   ok('板块榜同屏显示涨停数量和整体负涨幅', UI.renderMarket(state).includes('整体 -2.00%'));
@@ -849,55 +834,53 @@ console.log('\n· 核心受损与可成交性');
 
 console.log('\n────────────────────────');
 {
-  const P=YB.shadow;
-  ok('风控页提供独立影子账户入口',UI.renderShadow({}).includes('启动影子验证'));
-  const oldStorage=window.localStorage, saved=new Map();
-  window.localStorage={getItem:k=>saved.get(k)||null,setItem:(k,v)=>saved.set(k,v)};
-  const a=P.create(null,{at:Date.parse('2026-12-02T09:30:00+08:00'),modelHash:'fixed'});
-  P.save(YB.util.store,a);
   const html=UI.renderRisk(st);
-  ok('影子卡显示现金净值与回撤',html.includes('模拟净值')&&html.includes('现金')&&html.includes('已观察最大回撤'));
-  ok('计划止损与连续跌停压力分开显示',html.includes('计划止损损失')&&html.includes('连续三次跌停压力'));
-  ok('移除最大亏损保证',!html.includes('单笔最大亏损控制在')&&html.includes('可能使实际损失更大'));
-  ok('影子日志可下载和复制',html.includes('data-shadow="export"')&&html.includes('data-shadow="copy"'));
-  ok('录入持仓风险与模拟账户独立展示',html.includes('当前录入持仓的风险估算')&&html.includes('模拟风险余额'));
-  ok('显示记录需要持续观察与规则版本',html.includes('模型')&&html.includes('规则'));
-  YB.util.store.set('autoRefresh',false);
-  ok('自动观察关闭与最近采样状态对用户可见',UI.renderShadow(st).includes('自动观察已关闭')&&UI.renderShadow(st).includes('最近有效观察'));
-  YB.util.store.set('autoRefresh',true);
-  const ended=P.restart(YB.util.store,null,{at:Date.parse('2026-12-03T09:30:00+08:00'),modelHash:'fixed2'});
-  ok('归档实验可分别导出且新旧不拼接',ended.ok&&UI.renderShadow(st).includes('下载归档')&&UI.renderShadow(st).includes('归档并另启实验'));
-  checkHtml('影子账户风控页',html);
-  const ts=t=>Date.parse('2026-12-02T'+t+'+08:00');
-  const frame=t=>({date:'2026-12-02',at:ts(t),modelHash:'fixed',sessionVerified:true,trading:true,allowNew:true,marketCap:50,
-    quotes:{'600001':{price:10,open:10,high:10.2,low:9.9,prevClose:10,amount:t==='10:00:00'?1e8:1.1e8,time:'2026-12-02 '+t}},
-    decisions:[{code:'600001',name:'页面示例',theme:'示例题材',eligible:true,weight:20,reason:'仅用于页面检查'}]});
-  let sample=P.step(P.step(a,frame('10:00:00')),frame('10:03:01'));
-  const action=frame('10:06:02');action.quotes['600001'].corporateAction=true;
-  sample=P.step(sample,action);P.save(YB.util.store,sample);
-  ok('估值缺口隐藏回报数值并中断净值曲线',UI.renderShadow(st).includes('净值参考（待核对）')&&
-    /累计回报<\/div><div class="v[^\"]*">待核对/.test(UI.renderShadow(st))&&!UI.renderShadow(st).includes('<polyline'));
-  const gapHtml=UI.renderRisk(st);
-  P.save(YB.util.store,P.step(P.step(a,frame('10:00:00')),frame('10:03:01')));
-  if(process.argv.includes('--preview')) {
-    const css=fs.readFileSync(path.resolve(__dirname,'../www/css/app.css'),'utf8');
-    const pages=[UI.renderRisk(st),gapHtml];
-    fs.writeFileSync(path.resolve(__dirname,'../.verification/shadow-preview.html'),
-      '<!doctype html><html lang="zh-CN" data-theme="dark"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">'+
-      '<title>影子验证 · 页面检查</title><style>'+css+'body{margin:0}#app{width:390px;max-width:100%;margin:auto;min-height:100vh}main{padding:12px}nav{padding:10px;display:flex;gap:8px}</style>'+
-      '<body><div id="app"><nav><button class="btn" id="theme">切换主题</button><button class="btn" data-p="0">模拟记录</button><button class="btn" data-p="1">估值缺口</button></nav><main>'+pages[0]+'</main></div><script>const pages='+JSON.stringify(pages).replace(/</g,'\\u003c')+';document.addEventListener("click",e=>{const b=e.target.closest("[data-p]");if(b)document.querySelector("main").innerHTML=pages[b.dataset.p];if(e.target.id==="theme")document.documentElement.dataset.theme=document.documentElement.dataset.theme==="dark"?"light":"dark"});const params=new URLSearchParams(location.search);if(params.get("theme")==="light")document.documentElement.dataset.theme="light";if(params.get("page")==="1")document.querySelector("main").innerHTML=pages[1];addEventListener("load",()=>{const overflow=[...document.querySelectorAll("main *")].filter(el=>el.getBoundingClientRect().right>innerWidth+1);document.body.dataset.qaOverflow=String(overflow.length);document.body.dataset.qaWidth=String(innerWidth);});</script></body></html>');
-  }
-  YB.util.store.del(P.KEY);
-  window.localStorage=oldStorage;
+  ok('风控页不再显示影子验证入口', !html.includes('影子验证') && !html.includes('data-shadow'));
+  ok('移除最大亏损保证',!html.includes('单笔最大亏损控制在')&&html.includes('可能超出计划'));
+  ok('录入持仓风险独立展示',html.includes('当前录入持仓的风险估算')&&html.includes('模拟风险余额'));
 }
 {
-  const advanced=UI.renderSettingsSub({stack:[{name:'advanced'}]});
-  ok('高级页提供完整备份和恢复入口',advanced.includes('data-backup="export"')&&advanced.includes('data-backup="import"'));
+  const dataPage=UI.renderSettingsSub({stack:[{name:'data'}]});
+  ok('导出与备份页提供完整备份和恢复入口',dataPage.includes('data-backup="export"')&&dataPage.includes('data-backup="import"'));
   const items=Array.from({length:100},(_,i)=>Object.assign({},swingItems[0],{code:String(600000+i),pbBuyReady:true}));
   const html=UI.renderPicks({pickTab:'swing',swing:{items,filter:'all'}});
   ok('长波段列表首批40只并提供继续显示',(html.match(/class="sw-row/g)||[]).length<=40&&html.includes('data-list-more="swingLimit"'));
   const empty={pickTab:'swing',swing:null,swingScanning:false};const before=JSON.stringify(empty);UI.renderPicks(empty);
   ok('视图渲染不再修改状态或启动扫描',JSON.stringify(empty)===before);
+}
+{
+  const x=JSON.parse(JSON.stringify(st.short.list[0]));
+  const member=name=>({name,source:'ths-block-top',scope:'limit-up-sample',asOf:'2026-11-23',observedAt:Date.now(),stale:true});
+  x.industry='题材A';x.hybk='设备';x.concepts=[member('题材A'),member('题材B<script>')];
+  x.alertRoom={state:'estimate',dev3:.19,line3:.20,room3:1,gain3:.22,asOf:'2026-11-23',benchmark:{benchmarkName:'上证A股'},caveat:'滚动估算，以公告为准'};
+  const page=UI.renderPicks({...st,pickTab:'short',short:{...st.short,list:[x]}});
+  ok('展开行显示全部概念与原行业，来源与缓存状态可见',page.includes('题材A · 主展示')&&page.includes('题材B&lt;script&gt;')&&page.includes('行业 · 设备')&&page.includes('缓存待更新'));
+  ok('异动显示估算基准与百分点而非保证停牌',page.includes('偏离估算')&&page.includes('上证A股')&&page.includes('1.00 个百分点')&&!page.includes('触发停牌'));
+  x.alertRoom={state:'unknown',gain3:.25,reason:'基准日期未对齐'};
+  const missing=UI.renderPicks({...st,pickTab:'short',short:{...st.short,list:[x]}});
+  ok('缺基准时展示原始涨幅与未知原因',missing.includes('3日价格涨幅 +25.00%')&&missing.includes('异动参考待确认：基准日期未对齐'));
+  const sectors=E.sectorRank([x],10),m={...st.market,sectors};
+  ok('多板块榜告知家数不可相加',UI.renderSettingsSub({...st,market:m,stack:[{name:'sectors'}]}).includes('家数不可相加'));
+  const detail=UI.renderSector({...st,stack:[{key:'题材B<script>'}],short:{...st.short,list:[x]}});
+  ok('第二板块二级页确实能找到成员',detail.includes(x.name)&&!detail.includes('没有该板块的标的'));
+}
+{
+  /* 榜外展开：首屏窗口 20、按钮留在列表末尾、展开数量记在状态里。 */
+  const mkRow = (i) => ({ code: '6' + String(i).padStart(5, '0'), name: 'X' + i, score: 40, pct: 1,
+    price: 10, boards: 1, floatCap: 1e10, amount: 5e8, turnover: 5, sealAmount: 1e8,
+    firstSeal: 93000, tags: [], flags: [], veto: true, industry: '甲' });
+  const list = Array.from({ length: 45 }, (_, i) => mkRow(i));
+  const base = { market: st.market, pickTab: 'short', short: { list, sectors: [], heightCap: 2 }, shortCore: false };
+  const h1 = UI.renderPicks(base);
+  ok('榜外首屏只展开 20 行并保留展开按钮',
+    (h1.match(/data-kind="short"/g) || []).length === 20 && h1.includes('展开其余 25'),
+    (h1.match(/data-kind="short"/g) || []).length);
+  ok('展开按钮带起始偏移（新行插在按钮之前，按钮留在末尾）',
+    /data-more="excluded" data-offset="20"/.test(h1));
+  const h2 = UI.renderPicks({ ...base, excludedLimit: 40 });
+  ok('展开数量来自状态，重渲染不回落到 20 行',
+    (h2.match(/data-kind="short"/g) || []).length === 40 && h2.includes('展开其余 5'),
+    (h2.match(/data-kind="short"/g) || []).length);
 }
 console.log('通过 ' + pass + ' / 失败 ' + fail);
 process.exit(fail ? 1 : 0);

@@ -89,9 +89,113 @@ window.YB.require = function (name, dependencies) {
 
   /* ---------- 存储（localStorage 不可用时降级内存） ---------- */
   const memStore = {};
-  const dirtyStore = new Set();  // 写盘失败后，本会话以最新内存值为准，不能读回旧账。
+  const dirtyStore = new Set();  // 仅跟踪关键数据写盘失败；可重建缓存失败不算“丢失”。
   let quotaFreed = false;     // 曾因配额满而淘汰过旧缓存
   let quotaFailed = false;    // 淘汰后仍写不进去（真正的写失败）
+  /* 只清理网络可重建的缓存。持仓、交割、自选、账本、参数和设置不在其中：
+     配额再紧也不能拿用户数据换空间。 */
+  const CACHE_PATTERNS = [
+    /^kline\./,
+    /^pool\./,
+    /^ths\.blocks\./,
+    /^snap\.market$/,
+    /^swing\.cache$/,
+    /^hot\.disk$/,
+    /^conceptSticky$/,
+    /^phase\.lock$/,
+    /^leaderLock$/,
+    /^risk\.anchors$/,
+    /^closeRefresh$/,
+    /^updateMeta$/
+  ];
+
+  function isCacheKey(key, opts) {
+    if (opts && opts.cache === true) return true;
+    if (opts && opts.cache === false) return false;
+    return CACHE_PATTERNS.some(function (re) { return re.test(key); });
+  }
+
+  function isQuotaError(e) {
+    const name = e && e.name || '';
+    const msg = e && e.message || '';
+    return name === 'QuotaExceededError' ||
+      name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+      /quota/i.test(msg);
+  }
+
+  /** 可重建缓存，按“对下一条结论的影响最小”排列。 */
+  function cacheVictims(fullKey) {
+    const groups = [
+      /^yb\.kline\./,
+      /^yb\.ths\.blocks\./,
+      /^yb\.pool\./,
+      /^yb\.snap\.market$/,
+      /^yb\.swing\.cache$/,
+      /^yb\.hot\.disk$/,
+      /^yb\.conceptSticky$/,
+      /^yb\.phase\.lock$/,
+      /^yb\.leaderLock$/,
+      /^yb\.risk\.anchors$/,
+      /^yb\.closeRefresh$/,
+      /^yb\.updateMeta$/
+    ];
+    const out = [];
+    try {
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && k !== fullKey && groups.some(function (re) { return re.test(k); })) {
+          out.push(k);
+        }
+      }
+    } catch (e) {
+      return [];
+    }
+    return out.sort(function (a, b) {
+      const ai = groups.findIndex(function (re) { return re.test(a); });
+      const bi = groups.findIndex(function (re) { return re.test(b); });
+      return ai - bi;
+    });
+  }
+
+  /** 先直接写；仅遇到真实配额错误才逐项清理可重建缓存并重试。 */
+  function writeAfterEviction(fullKey, raw) {
+    const victims = cacheVictims(fullKey);
+    for (let i = 0; i < victims.length; i++) {
+      try {
+        window.localStorage.removeItem(victims[i]);
+        quotaFreed = true;
+      } catch (e) {
+        continue;
+      }
+      try {
+        window.localStorage.setItem(fullKey, raw);
+        return true;
+      } catch (e) {
+        if (!isQuotaError(e)) return false;
+      }
+    }
+    return false;
+  }
+
+  function persistRaw(fullKey, raw) {
+    try {
+      window.localStorage.setItem(fullKey, raw);
+      return true;
+    } catch (e) {
+      return isQuotaError(e) && writeAfterEviction(fullKey, raw);
+    }
+  }
+
+  /** 键是否仍可读：只看存在性，不解析整份值（keys() 的调用方随后还会再 get）。 */
+  function present(key) {
+    const tx = batchState();
+    if (tx && Object.prototype.hasOwnProperty.call(tx.values, key)) return true;
+    if (tx && tx.remove.indexOf(key) >= 0) return false;
+    if (dirtyStore.has(key)) return key in memStore;
+    try { return window.localStorage.getItem('yb.' + key) != null; }
+    catch (e) { return key in memStore; }
+  }
+
   const BATCH_KEY = 'yb.pending-write.v1';
   let pendingBatch, batchLoaded = false;
   function batchState() {
@@ -109,8 +213,13 @@ window.YB.require = function (name, dependencies) {
     const tx = batchState();
     if (!tx) return true;
     try {
-      Object.keys(tx.values).forEach(key => window.localStorage.setItem('yb.' + key, JSON.stringify(tx.values[key])));
+      Object.keys(tx.values).forEach(key => {
+        if (!persistRaw('yb.' + key, JSON.stringify(tx.values[key]))) {
+          throw new Error('StorageBlocked');
+        }
+      });
       tx.remove.forEach(key => window.localStorage.removeItem('yb.' + key));
+      if (!persistRaw(BATCH_KEY, '')) throw new Error('StorageBlocked');
       window.localStorage.removeItem(BATCH_KEY);
       pendingBatch = null; return true;
     } catch (e) { quotaFailed = true; return false; }
@@ -130,38 +239,34 @@ window.YB.require = function (name, dependencies) {
       }
     },
     /**
-     * 写盘。配额满时先淘汰最旧的涨停池快照再重试一次。
-     * 原来这里失败是静默的：配额一满，池子/快照就不再落盘，用户看到的是
-     * 「昨天还有数据，今天打开没了」，却没有任何提示。持仓这类关键数据
-     * 不参与淘汰——宁可让池子丢，也不能丢用户的钱。
+     * 写盘。配额满时按“结论影响最小”淘汰旧 K 线、题材池、市场快照和派生
+     * 状态后重试。缓存写失败不进入全局“未保存”提示；关键写入失败才记录，
+     * 且持仓、交割、自选、账本、参数和设置永远不作为淘汰对象。
      */
-    set(key, val) {
+    set(key, val, opts) {
       if (!finishBatch()) return false;
+      const cacheOnly = isCacheKey(key, opts);
       memStore[key] = val;
-      const raw = JSON.stringify(val);
+      let raw;
       try {
-        window.localStorage.setItem('yb.' + key, raw);
-        dirtyStore.delete(key);
-        return true;
+        /* 调用方已经序列化过大对象时可直接传 raw，避免同样的 JSON 再造一次。 */
+        raw = opts && typeof opts.raw === 'string' ? opts.raw : JSON.stringify(val);
       } catch (e) {
-        try {
-          const victims = [];
-          for (let i = 0; i < window.localStorage.length; i++) {
-            const k = window.localStorage.key(i);
-            if (k && k.indexOf('yb.pool.') === 0) victims.push(k);
-          }
-          victims.sort();                     // 键名带日期，字典序即新旧序
-          while (victims.length > 1) window.localStorage.removeItem(victims.shift());
-          window.localStorage.setItem('yb.' + key, raw);
-          dirtyStore.delete(key);
-          quotaFreed = true;
-          return true;
-        } catch (e2) {
+        if (!cacheOnly) {
           quotaFailed = true;
           dirtyStore.add(key);
-          return false;
         }
+        return false;
       }
+      if (persistRaw('yb.' + key, raw)) {
+        dirtyStore.delete(key);
+        return true;
+      }
+      if (!cacheOnly) {
+        quotaFailed = true;
+        dirtyStore.add(key);
+      }
+      return false;
     },
     quota() { return { freed: quotaFreed, failed: quotaFailed, pending: dirtyStore.size + (batchState() ? 1 : 0) }; },
     keys() {
@@ -170,26 +275,31 @@ window.YB.require = function (name, dependencies) {
         const k=window.localStorage.key(i); if (k && k.indexOf('yb.')===0 && k!==BATCH_KEY) keys.add(k.slice(3));
       } } catch(e) {}
       const tx=batchState(); if(tx){Object.keys(tx.values).forEach(k=>keys.add(k));tx.remove.forEach(k=>keys.delete(k));}
-      return Array.from(keys).filter(k=>store.get(k,undefined)!==undefined).sort();
+      return Array.from(keys).filter(present).sort();
     },
     batch(values, remove) {
       if (!finishBatch()) return false;
-      const tx = { values: JSON.parse(JSON.stringify(values)), remove: remove || [] };
-      try { window.localStorage.setItem(BATCH_KEY, JSON.stringify(tx)); }
+      let tx;
+      try { tx = { values: JSON.parse(JSON.stringify(values)), remove: remove || [] }; }
       catch(e) { quotaFailed=true; return false; }
+      if (!persistRaw(BATCH_KEY, JSON.stringify(tx))) { quotaFailed=true; return false; }
       pendingBatch=tx;
       Object.keys(tx.values).concat(tx.remove).forEach(k=>{delete memStore[k];dirtyStore.delete(k);});
       finishBatch();
       return true; // Durable intent is committed; reads use the complete overlay until checkpointing succeeds.
     },
     recover: finishBatch,
-    del(key) {
+    del(key, opts) {
       if (!finishBatch()) return false;
+      const cacheOnly = isCacheKey(key, opts);
       delete memStore[key];
       try {
         window.localStorage.removeItem('yb.' + key);
         dirtyStore.delete(key);
-      } catch (e) { dirtyStore.add(key); }
+      } catch (e) {
+        if (cacheOnly) dirtyStore.delete(key);
+        else dirtyStore.add(key);
+      }
     }
   };
 
@@ -215,7 +325,7 @@ window.YB.require = function (name, dependencies) {
   function reportError(where,error) {
     errors.push({at:Date.now(),where,message:String(error && error.message || error || '未知错误').slice(0,240)});
     if(errors.length>12)errors.shift();
-    try{if(YB.ui&&YB.ui.toast&&Date.now()-(reportError.lastAt||0)>5000){reportError.lastAt=Date.now();YB.ui.toast('操作未完成，可重试或到高级页备份数据');}}catch(e){}
+    try{if(YB.ui&&YB.ui.toast&&Date.now()-(reportError.lastAt||0)>5000){reportError.lastAt=Date.now();YB.ui.toast('操作未完成，可重试或到导出与备份保存数据');}}catch(e){}
     return errors[errors.length-1];
   }
   if(window.addEventListener){

@@ -120,6 +120,27 @@ const ok = (name, cond, extra) => {
   ok('固定回调在隔离页面取得数据并不污染主页面',(await fixed).close===12&&window.fixedQuote===undefined);
   const release=N.manifest('https://custom.example/update.js');await tick();const releaseFrame=scripts.at(-1);releaseFrame.context.YB_UPDATE={versionCode:99};releaseFrame.script.onload();
   ok('更新脚本同样隔离且不读取主页面残留元数据',(await release).versionCode===99&&window.YB_UPDATE===undefined);
+  console.log('\n迟到请求不得覆盖新缓存');
+  let releaseOld;
+  const slow=N.cached('race-old',100,()=>new Promise(r=>{releaseOld=r;}));
+  await tick();
+  now+=500;
+  await N.cached('race-old',100,()=>Promise.resolve('new'));
+  releaseOld('old');
+  await slow;
+  const afterSlow=await N.cached('race-old',1000,()=>Promise.resolve('unexpected'));
+  ok('旧请求迟到返回不覆盖已刷新的新值',afterSlow==='new',afterSlow);
+
+  let rejectOld;
+  const failing=N.cached('race-fail',100,()=>new Promise((_,rej)=>{rejectOld=rej;}));
+  await tick();
+  now+=500;
+  await N.cached('race-fail',100,()=>Promise.resolve('good'));
+  rejectOld(Error('late'));
+  let lateFailed=false;try{await failing;}catch(e){lateFailed=true;}
+  const kept=await N.cached('race-fail',1000,()=>Promise.resolve('recomputed'));
+  ok('旧请求失败不删除较新的缓存',lateFailed&&kept==='good',kept);
+
   let syncThrow=false;try{await N.cached('sync-throw',10,()=>{throw Error('producer');});}catch(e){syncThrow=true;}
   ok('同步producer异常变成可捕获失败且不留缓存',syncThrow&&!N.cacheInfo().keys.includes('sync-throw'));
 

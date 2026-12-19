@@ -41,7 +41,7 @@ const _ls = {
 global.localStorage = _ls;
 global.window.localStorage = _ls;
 
-['util.js', 'net.js', 'sources.js', 'engine.js', 'portfolio.js', 'kline.js', 'shadow.js', 'ui.js']
+['util.js', 'net.js', 'sources.js', 'engine.js', 'portfolio.js', 'kline.js', 'ui.js']
   .forEach((f) => require(path.join(WEB, 'js', f)));
 
 const YB = global.window.YB;

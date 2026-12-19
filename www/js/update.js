@@ -121,7 +121,7 @@
    * 版本以 AndroidManifest 为唯一真源，运行时从原生读。
    * 网页预览没有 Bridge，用下面这个兜底值（build 脚本会同步）。
    */
-  var FALLBACK = { code: 67, name: '1.2.48' };
+  var FALLBACK = { code: 73, name: '1.2.54' };
 
   function current() {
     try {

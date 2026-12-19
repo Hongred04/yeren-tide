@@ -40,7 +40,7 @@ PY_BIN="$(command -v python || command -v python3)"
 
 mkdir -p "$LOG_DIR"
 
-# -------- 0. 打包前快照 + 变更预览 --------
+# -------- 0. 打包前快照 + 严格版本预检 --------
 echo "▸ 一键打包 $TS"
 if [ "${1:-}" = "--diff" ]; then
   "$PY_BIN" tools/record_build.py snapshot || die "源码清单扫描失败"
@@ -48,7 +48,8 @@ if [ "${1:-}" = "--diff" ]; then
   exit 0
 fi
 "$PY_BIN" tools/record_build.py snapshot || die "源码清单扫描失败"
-"$PY_BIN" tools/record_build.py diff || true
+"$PY_BIN" tools/record_build.py diff --strict \
+  || die "版本预检未通过（内容有变化时，versionCode 与 versionName 必须同步递增）"
 
 # -------- 1. 完整构建（build_apk.sh：测试 → 混淆 → 编译 → 签名 → 校验） --------
 echo "▸ 开始完整构建，日志：build/logs/$(basename "$LOG")"
@@ -67,6 +68,7 @@ diag() {
   grep -q "缺少 JDK" "$LOG" && echo "· 缺 JDK17：解压到 ~/android-toolchain/jdk17"
   grep -q "需要 node" "$LOG" && echo "· 需要安装 Node.js 并加入 PATH"
   grep -q "测试未全过" "$LOG" && echo "· 单测未过：逐个运行 node tools/test-*.js 看细节，修完再打包"
+  grep -q "versionCode" "$LOG" && echo "· 版本预检：修改 AndroidManifest 的 versionCode/versionName，并更新 CHANGELOG 顶部版本"
   grep -q "文档与代码不一致" "$LOG" && echo "· 文档漂移：运行 node tools/doc-lint.js，按清单同步 DESIGN/LOGIC/README"
   grep -q "javascript-obfuscator" "$LOG" && echo "· 在项目根目录执行：npm i --no-save javascript-obfuscator（或临时 HARDEN=0 bash package_apk.sh）"
   grep -q "javac 编译失败" "$LOG" && echo "· Java 编译失败：报错行在本日志上方，通常是 android/java 里 import / API 用法问题"

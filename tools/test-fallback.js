@@ -7,8 +7,19 @@
  * 不测网络本身（fetch 用桩），也不依赖真实接口。
  */
 const path = require('path');
-const REAL_DATE=Date,FIXED_TS=Date.parse('2026-11-26T20:10:00+08:00');
-global.Date=class extends REAL_DATE { constructor(...args){super(...(args.length?args:[FIXED_TS]));} static now(){return FIXED_TS;} };
+
+/* 备用源夹具按 2026-12-01 的前 5 个自然日构造。测试若是读真实日期，
+   过几天后这些池子会滚出 recentZtCodes 窗口，代码没坏却会随机失败。 */
+const FIXED_TS = new Date('2026-12-01T12:00:00+08:00').getTime();
+const RealDate = Date;
+class FixedDate extends RealDate {
+  constructor() {
+    if (!arguments.length) super(FIXED_TS);
+    else super(...arguments);
+  }
+  static now() { return FIXED_TS; }
+}
+global.Date = FixedDate;
 
 /* ---------- DOM 垫片（net.js 注 script 用） ---------- */
 const fakeEl = () => ({
@@ -250,13 +261,25 @@ function ok(name, cond, extra) {
     YB.util.store.del(yKey);
   }
 
-  console.log('\n· 行情兜底（东财 push2）');
+  console.log('\n· 同花顺落盘的涨停池按历史池读取');
+{
+  const key = 'pool.getTopicZTPool.' + '20261130';
+  YB.util.store.set(key, [{ code: '002242', name: '九阳股份', boards: 2, amount: 1e9 }]);
+  YB.net.clearCache();
+  const hist = await S.limitUpPool('20261130');
+  ok('同花顺紧凑键读回仍有代码、名称与连板数',
+    hist.length === 1 && hist[0].code === '002242' && hist[0].name === '九阳股份' && hist[0].boards === 2,
+    hist[0]);
+  YB.util.store.del(key);
+}
+
+console.log('\n· 行情兜底（东财 push2）');
 {
   /* 用真实返回片段测映射：fltt=2 下 f2 就是价格 */
   const diff = [
     { f2: 41.9, f3: 8.66, f4: 3.34, f5: 1270610, f6: 5175133433.13,
       f7: 10.02, f8: 6.9, f9: 21.3, f12: '002242', f14: '九阳股份',
-      f15: 42.42, f16: 37.66, f17: 38.56, f18: 38.56, f20: 3.19e10, f21: 3.19e10, f23: 4.1 },
+      f15: 42.42, f16: 37.66, f17: 38.56, f18: 38.56, f20: 3.19e10, f21: 3.19e10, f23: 4.1, f124: 1767225600 },
     { f2: '-', f3: '-', f12: '000000', f14: '停牌股' }
   ];
   const m = YB.src.mapEMQuotes(diff);
@@ -269,6 +292,7 @@ function ok(name, cond, extra) {
   ok('成交量从手换成股', m['002242'].vol === 127061000);
   ok('停牌/无价的行被丢弃', !m['000000']);
   ok('来源标记为 eastmoney（界面据此提示降级）', m['002242'].src === 'eastmoney');
+  ok('东财行情带上东八区行情时间，报价新鲜度可核验', m['002242'].time === '2026-01-01 08:00:00', m['002242'].time);
 }
 
 console.log('\n· 近期涨停候选（recentZtCodes 双结构适配）');
@@ -337,12 +361,51 @@ console.log('\n· 本地日线快照兜底（klines-bundle）');
 }
 
 {
+  /* 波段形态要 179 根；磁盘只留 130 根。声明 minBars 后不能把短缓存当完整历史。 */
+  const disk = Array.from({ length: 130 }, (_, i) => ({
+    date: '2026-' + String(1 + Math.floor(i / 28)).padStart(2, '0') + '-' + String(1 + (i % 28)).padStart(2, '0'),
+    open: 10, close: 10 + i * 0.01, high: 10.1, low: 9.9, vol: 1e6
+  }));
+  YB.util.store.set('kline.day.sh600003', { at: Date.now(), bars: disk });
+  YB.net.clearCache();
+  const oldPick2 = YB.net.pick;
+  let netCalls = 0;
+  const longBars = Array.from({ length: 200 }, (_, i) => {
+    const d = new Date(Date.UTC(2025, 0, 1) + i * 86400000);
+    return [d.toISOString().slice(0, 10).replace(/-/g, ''), 10, 10 + i * 0.01, 10.2, 9.8, 1e6];
+  });
+  YB.net.pick = async () => {
+    netCalls++;
+    return { data: { sh600003: { qfqday: longBars } } };
+  };
+  const bars = await YB.src.dayKline('600003', 380, 179);
+  ok('声明最少 179 根时不再拿 130 根磁盘缓存冒充完整历史',
+    bars.length >= 179 && netCalls > 0, bars.length + '/net=' + netCalls);
+  YB.net.pick = oldPick2;
+  YB.util.store.del('kline.day.sh600003');
+}
+
+{
   const oldFetch=global.fetch;let calls=0;
   global.fetch=async url=>{calls++;return{ok:true,json:async()=>({status_code:0,data:{limit_up_count:{today:{num:String(url).includes('20261124')?24:25}}}})}};
   YB.net.clearCache();YB.net.mark('ths',true);
   const a=await S.thsCounts('20261124'),b=await S.thsCounts('20261125');
   ok('同花顺家数缓存按日期隔离而非整会话复用',a.zt===24&&b.zt===25&&calls===2);
   global.fetch=oldFetch;
+}
+{
+  const old=YB.net.pick;let calls=0;
+  const rows=Array.from({length:5},(_,i)=>['2026-11-'+String(20+i),10,10+i,11+i,9,100]);
+  YB.net.clearCache();
+  YB.net.pick=async(url)=>{calls++;const code=String(url).match(/param=([^,]+)/)[1];return{data:{[code]:code.startsWith('sh000')?{day:rows}:{qfqday:rows}}};};
+  window.KLINES_BUNDLE={'000002':rows.map(r=>[r[0],1,1,1,1,1])};
+  const x=await S.alertSeries('600111'),y=await S.alertSeries('600111'),index=await S.alertSeries('sh000002');
+  ok('异动专用序列缓存复用并保留复权与来源',x===y&&calls===2&&x.adjustment==='qfq'&&x.source==='tencent');
+  ok('基准指数允许裸day且不拼接同号股票快照',index.bars.length===5&&index.bars[0].close===10&&S.bundleBars('sh000002')===null);
+  YB.net.clearCache();YB.net.pick=async()=>({data:{sh600111:{day:rows}}});
+  let rejected=false;try{await S.alertSeries('600111');}catch(e){rejected=true;}
+  ok('个股仅有裸day不能假称前复权异动输入',rejected);
+  YB.net.pick=old;delete window.KLINES_BUNDLE;
 }
 console.log('\n通过 ' + pass + ' / 失败 ' + fail);
   process.exit(fail ? 1 : 0);

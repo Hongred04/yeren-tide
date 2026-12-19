@@ -82,7 +82,7 @@ global.getComputedStyle = () => ({ getPropertyValue: () => '' });
 global.requestAnimationFrame = (fn) => setTimeout(fn, 0);
 
 const web = path.resolve(__dirname, '..', 'www', 'js');
-['util.js', 'net.js', 'sources.js', 'engine.js', 'shadow.js', 'backup.js', 'portfolio.js', 'kline.js', 'ui.js', 'update.js', 'ledger.js'].forEach((f) => require(path.join(web, f)));
+['util.js', 'net.js', 'sources.js', 'engine.js', 'backup.js', 'export.js', 'portfolio.js', 'kline.js', 'ui.js', 'update.js', 'ledger.js'].forEach((f) => require(path.join(web, f)));
 
 const YB = global.window.YB;
 
@@ -140,7 +140,7 @@ YB.src.dayKline = async () => BARS;
 
 /* 概念板块桩：九阳/真视通归到「机器人概念」，格林达不在任何概念里 */
 YB.src.thsBlocks = async () => ([
-  { name: '机器人概念', ztNum: 2, continuousNum: 1, high: '3天3板', days: 3,
+  { name: '机器人概念', asOf:YB.util.dateStr(), observedAt:Date.now(), ztNum: 2, continuousNum: 1, high: '3天3板', days: 3,
     codes: ['002242', '002771'] }
 ]);
 /* 炸板池也桩掉，否则测试会去真的打同花顺接口，把首屏拖过快照写入的时点 */
@@ -154,6 +154,10 @@ YB.src.thsBroken = async () => ({});
   hist['2026-11-21'] = { maxBoard: 8, mes: 40, zt: 20, dt: 5, volRatio: 1 };   // 周六
   YB.util.store.set('hist', hist);
 })();
+
+/* 旧版本遗留的影子账户/归档：启动时应被清理。 */
+window.localStorage.setItem('yb.legacy-paper', JSON.stringify({ version: 'shadow-1.0.0', journal: [] }));
+window.localStorage.setItem('yb.legacy-paper-archives', JSON.stringify([{ id: 'paper-1', seal: 'abc', openPositions: 0 }]));
 
 /* ---------- 加载 app.js（会自启动） ---------- */
 require(path.join(web, 'app.js'));
@@ -222,39 +226,31 @@ setTimeout(async () => {
   }
 
   const m = st.market;
+  ok('启动时清理旧版影子账户与归档',
+    YB.util.store.get('legacy-paper', null) === null && YB.util.store.get('legacy-paper-archives', null) === null);
   {
-    const oldMarket=st.market,oldShort=st.short,oldQuotes=YB.src.quotes,oldKline=YB.src.dayKline;
-    const now=Date.now(),date=YB.engine.cstDateStr(now);
-    const sample=YB.shadow.create(null,{at:now,modelHash:'pending-model'});
-    const emptyStore=YB.util.store.get(YB.shadow.KEY,null);
-    YB.shadow.save(YB.util.store,sample);
-    const q={code:'600001',name:'候选',price:10,pct:0,open:10,high:10.1,low:9.9,prevClose:10,
-      time:date+' 15:00:03',amount:1e8};
-    st.market={indexes:[q],emotion:{phaseKey:'main',maxPosition:50,firstPosition:20},updatedAt:now};
-    st.short={list:[{code:'600001',name:'候选',score:80,flags:[],tags:[],relay:'ok'}]};
-    YB.src.quotes=async()=>({'600001':q});YB.src.dayKline=async()=>[{date,close:10}];
-    await YB.app.refreshDecisionContext();
-    ok('影子账户规则不匹配由真实编排自动暂停',YB.shadow.read(YB.util.store).status==='rules-changed');
-    const paused=YB.shadow.read(YB.util.store);
-    ok('暂停原因落盘且日志校验完整',YB.shadow.verify(paused).ok&&paused.journal.some(e=>e.type==='PAUSE'));
-    const oldNow=FIXED_TS,oldPreopen=st.preopen,oldAnchors=YB.util.store.get('risk.anchors',null);
-    FIXED_TS=Date.parse(date+'T10:00:00+08:00');st.preopen=false;
-    YB.util.store.set('risk.anchors',{date,items:[]});
-    q.time=date+' 10:00:00';
-    YB.shadow.save(YB.util.store,YB.shadow.create(null,{at:Date.now(),modelHash:YB.app.shadowModelHash()}));
-    await YB.app.refreshDecisionContext();
-    const observed=YB.shadow.read(YB.util.store);
-    ok('真实编排冻结合格候选且当前观察不追认成交',observed.journal.some(e=>e.type==='OBSERVATION'&&e.data.decisions[0].eligible)&&
-      observed.orders.length===1&&observed.positions.length===0);
-    FIXED_TS+=181000;q.time=date+' 10:03:01';q.amount=1.1e8;
-    await YB.app.refreshDecisionContext();
-    const forward=YB.shadow.read(YB.util.store);
-    ok('后续刷新经真实编排产生保守模拟成交',forward.counters.buys===1&&forward.positions.length===1&&forward.totalFees>0);
-    ok('真实编排导出的输入可离线逐条复算',require('./reconcile-shadow.js').reconcile(forward).ok);
-    FIXED_TS=oldNow;st.preopen=oldPreopen;
-    if(oldAnchors)YB.util.store.set('risk.anchors',oldAnchors);else YB.util.store.del('risk.anchors');
-    if(emptyStore)YB.util.store.set(YB.shadow.KEY,emptyStore);else YB.util.store.del(YB.shadow.KEY);
-    st.market=oldMarket;st.short=oldShort;YB.src.quotes=oldQuotes;YB.src.dayKline=oldKline;
+    const market=st.market,short=st.short,zb=st.zbPool,series=YB.src.alertSeries,minute=YB.src.minuteData;
+    const date=YB.util.dateStr(),dates=['2026-11-18','2026-11-19','2026-11-20',date];
+    const stock=dates.map((d,i)=>({date:d,close:i===3?12.2:10})),index=dates.map((d,i)=>({date:d,close:i===3?103:100}));
+    st.market={indexes:[{time:date+' 15:00:03'}],emotion:market.emotion,updatedAt:Date.now()};
+    const row={code:'600111',name:'异动样本',industry:'设备',score:80,flags:[],tags:[]};
+    st.short={list:[row]};st.zbPool=[];
+    let calls=[];
+    YB.src.minuteData=async()=>null;
+    YB.src.alertSeries=async code=>{calls.push(code);return{code,source:'fixture',adjustment:code==='600111'?'qfq':'index',bars:code==='600111'?stock:index};};
+    await YB.app.enrichTails();
+    ok('分时缺失不阻止独立异动计算，编排选对基准',row.alertRoom.state==='estimate'&&Math.abs(row.alertRoom.dev3-.19)<1e-9&&calls.includes('sh000002'));
+    let releaseSeries;row.tailDone=false;
+    YB.src.alertSeries=code=>code==='600111'?new Promise(resolve=>{releaseSeries=resolve;}):Promise.resolve({code,bars:index});
+    const pending=YB.app.enrichTails();await new Promise(r=>setTimeout(r,0));
+    const beforeAlert=JSON.stringify(row.alertRoom);
+    st.market={...st.market,updatedAt:Date.now()+1};
+    releaseSeries({code:'600111',source:'fixture',adjustment:'qfq',bars:stock});
+    // The old pass may request a benchmark before reaching its guard; return one immediately.
+    YB.src.alertSeries=async code=>({code,bars:index});
+    await pending;
+    ok('旧市场异动补数不写入新的市场对象',st.market.updatedAt>market.updatedAt&&JSON.stringify(row.alertRoom)===beforeAlert);
+    YB.src.alertSeries=series;YB.src.minuteData=minute;st.market=market;st.short=short;st.zbPool=zb;
   }
   {
     const originalMarket = st.market;
@@ -309,13 +305,13 @@ setTimeout(async () => {
       jy && jy.industry);
     const origBlocks = YB.src.thsBlocks;
     YB.src.thsBlocks = async () => ([
-      { name: 'AI应用', ztNum: 9, continuousNum: 1, high: '2天2板', days: 1,
+      { name: 'AI应用', asOf:YB.util.dateStr(), observedAt:Date.now(), ztNum: 9, continuousNum: 1, high: '2天2板', days: 1,
         /* 只圈已粘滞的两只票——变异块若新拉无关票入伙,会在共享池对象上
            污染后续断言(生产环境今日/昨日池是独立对象,无此问题) */
         codes: ['002242', '002771'],
         stocks: [{ code: '002242', first: 34000 }, { code: '002771', first: 34000 }] },
-      { name: '机器人概念', ztNum: 4, continuousNum: 2, high: '6天6板', days: 4,
-        codes: ['002771', '300448', '603960'], stocks: [{ code: '002771', first: 34000 }] }
+      { name: '机器人概念', asOf:YB.util.dateStr(), observedAt:Date.now(), ztNum: 4, continuousNum: 2, high: '6天6板', days: 4,
+        codes: ['002242', '002771', '300448', '603960'], stocks: [{ code: '002771', first: 34000 }] }
     ]);
     await YB.app.loadMarket(true);
     const jy2 = (st.ztPool || []).filter((x) => x.code === '002242')[0];
@@ -341,14 +337,27 @@ setTimeout(async () => {
     ok('概念接口超时 → 用当日粘滞归属,口径不再来回切',
       !!jy3 && jy3.industry === '机器人概念' && st.market.conceptMode === true,
       jy3 && (jy3.industry + '/conceptMode=' + st.market.conceptMode));
-    ok('嵌套表随粘滞从落盘恢复（重启后接口失败双主线不回归）',
-      !!st.conceptNested && typeof st.conceptNested === 'object',
+    ok('接口失败不从旧缓存恢复推断的母子分类',
+      !!st.conceptNested && Object.keys(st.conceptNested).length === 0,
       st.conceptNested);
     /* 恢复原桩 + 清当日粘滞（内存与落盘都清，让后续断言回到「首次加载」语义） */
     YB.src.thsBlocks = origBlocks;
     st.conceptSticky = null;
     YB.util.store.del('conceptSticky');
     await YB.app.loadMarket(true);
+  }
+
+  {
+    const original=YB.src.thsBlocks;let releaseOld;
+    const oldResponse=new Promise(resolve=>{releaseOld=resolve;});
+    YB.src.thsBlocks=()=>oldResponse;st.conceptSticky=null;YB.util.store.del('conceptSticky');
+    await YB.app.loadMarket(true);
+    YB.src.thsBlocks=async()=>[{name:'新一轮题材',codes:['002242','002771'],asOf:YB.util.dateStr(),observedAt:Date.now()}];
+    await YB.app.loadMarket(true);
+    releaseOld([{name:'旧一轮题材',codes:['002242','002771'],asOf:YB.util.dateStr(),observedAt:Date.now()}]);
+    await new Promise(r=>setTimeout(r,50));
+    ok('旧轮迟到概念响应不得覆盖新轮归属',st.ztPool.find(x=>x.code==='002242').industry==='新一轮题材'&&!st.market.mainlineMap['旧一轮题材']);
+    YB.src.thsBlocks=original;st.conceptSticky=null;YB.util.store.del('conceptSticky');await YB.app.loadMarket(true);
   }
 
   /* 2026-11-28 板块数据同花顺优先(R-D0-06):概念接口「慢」不等于「失败」。
@@ -374,7 +383,7 @@ setTimeout(async () => {
         !!jy0 && jy0.industry !== '机器人概念',
       jy0 && (jy0.industry + '/conceptMode=' + st.market.conceptMode));
     release([
-      { name: '机器人概念', ztNum: 4, continuousNum: 2, high: '6天6板', days: 4,
+      { name: '机器人概念', asOf:YB.util.dateStr(), observedAt:Date.now(), ztNum: 4, continuousNum: 2, high: '6天6板', days: 4,
         codes: ['002242', '002771'],
         stocks: [{ code: '002242', first: 34000 }, { code: '002771', first: 34000 }] },
       [], {}
@@ -394,9 +403,43 @@ setTimeout(async () => {
     await YB.app.loadMarket(true);
   }
 
-  /* 2026-11-28 板块口径桥(R-D0-08):题材模式下强势股东财行业对不上概念名,
-     共振特征/主线分/板块地位分/板块内审美对未涨停强势股系统性失效。
-     桥 = 已归属概念的涨停股按东财行业投票(≥2票且≥50%指向同一概念)。 */
+  {
+    const mk=(name,codes,extra={})=>({name,codes,asOf:YB.util.dateStr(),observedAt:Date.now(),days:2,...extra});
+    const stock={code:'600111',industry:'有色金属'}, cache={};
+    YB.app.assignConcepts([stock],[mk('稀土',['600111','600111']),mk('机器人',['600111'])],cache);
+    ok('一股保留全部逐代码命中题材，重复成员只留一次',stock.concepts.length===2&&stock.hybk==='有色金属');
+    const first=stock.industry;
+    YB.app.assignConcepts([stock],[mk('稀土',['600111'],{ztNum:100}),mk('机器人',['600111'],{ztNum:1})],cache);
+    ok('板块热度翻转不切主展示，也不改变第二归属',stock.industry===first&&stock.concepts.length===2);
+    YB.app.assignConcepts([stock],[mk('稀土',['600111']),mk('机器人',['600222'])],cache);
+    ok('主展示仍在榜但代码已移出时必须撤掉旧关联',stock.industry==='稀土'&&stock.concepts.length===1);
+    const restore={code:'600111',industry:'有色金属'};
+    YB.app.restoreConcepts([restore],cache);
+    ok('同日断网恢复多关联时标记缓存及原日期',restore.concepts[0].stale&&restore.concepts[0].asOf===YB.util.dateStr());
+    YB.app.assignConcepts([stock],[mk('昨日题材',['600111'],{asOf:'2026-11-20'})],cache);
+    ok('不同日期源不被当作今日关联，已消失成员回原行业',stock.concepts.length===0&&stock.industry==='有色金属');
+    const sealed={code:'600111',industry:'有色金属'};
+    YB.app.assignConcepts([sealed],[mk('甲',['600111'],{stocks:[{code:'600111',first:0}]}),mk('乙',['600111'],{stocks:[{code:'600111',first:34200}]})],{});
+    ok('无封板时间的板块不遮住后面板块的有效首封时间',sealed.firstSeal===173000,sealed.firstSeal);
+    const sealed2={code:'600112',industry:'有色金属'};
+    YB.app.assignConcepts([sealed2],[mk('甲',['600112'],{stocks:[{code:'600112',first:34200}]}),mk('乙',['600112'],{stocks:[{code:'600112',first:0}]})],{});
+    ok('后一个板块缺封板时间不覆盖已有的有效值',sealed2.firstSeal===173000,sealed2.firstSeal);
+    const raw={code:'600222',industry:'家电'};
+    const proved={code:'600111',industry:'稀土',hybk:'有色金属',concepts:restore.concepts};
+    const bridged=YB.app.bridgedExtras([raw,{code:'600111',industry:'有色金属'}],YB.app.conceptBridgeFrom([proved]));
+    ok('关联表按代码补成员，不按行业扩散',bridged[0]===raw&&bridged[1].concepts.length===1&&bridged[1].industry==='稀土');
+    const oldAnchors=YB.util.store.get('risk.anchors',null);
+    YB.util.store.set('risk.anchors',{date:YB.util.dateStr(),items:[{code:'600999',name:'旧核心',industry:'旧推断概念'}]});
+    const migrated=YB.app.captureRiskAnchors();
+    ok('旧版风险锚点保留身份但不沿用无证据概念',migrated[0].code==='600999'&&!migrated[0].industry&&migrated[0].concepts.length===0);
+    if(oldAnchors)YB.util.store.set('risk.anchors',oldAnchors);else YB.util.store.del('risk.anchors');
+    const old=YB.util.store.get('conceptSticky',null),oldMemory=st.conceptSticky;
+    st.conceptSticky=null;YB.util.store.set('conceptSticky',{date:YB.util.dateStr(),map:{600222:{name:'旧推断'}}});
+    ok('旧版无证据归属缓存不会迁移成事实',Object.keys(YB.app.stickyMap()).length===0);
+    if(old)YB.util.store.set('conceptSticky',old);else YB.util.store.del('conceptSticky');st.conceptSticky=oldMemory;
+  }
+
+  /* 回归：旧行业投票不能继续当作逐代码成员证据。 */
   {
     const bridge = YB.app.conceptBridgeFrom([
       { code: '1', hybk: '小家电', industry: '机器人概念' },
@@ -405,8 +448,8 @@ setTimeout(async () => {
       { code: '5', hybk: 'IT服务', industry: '机器人概念' },
       { code: '4', hybk: '纺织', industry: '半导体' }
     ]);
-    ok('口径桥:行业 ≥2 票且多数指向 → 桥接到概念',
-      bridge['小家电'] === '机器人概念' && bridge['IT服务'] === '机器人概念',
+    ok('同业多票也不能证明其他股票的概念归属',
+      !bridge['小家电'] && !bridge['IT服务'],
       bridge);
     ok('口径桥:单票行业不桥接（≥2 票门槛）', !bridge['纺织'], bridge['纺织']);
     const amb = YB.app.conceptBridgeFrom([
@@ -417,8 +460,8 @@ setTimeout(async () => {
     const mapped = YB.app.bridgedExtras(
       [{ code: '9', industry: '小家电', pct: 6 }, { code: '8', industry: '电子化学', pct: 3 }],
       bridge);
-    ok('桥映射:强势股副本行业换成概念,原行不动',
-      mapped[0].industry === '机器人概念' && mapped[0].bridged === true &&
+    ok('不按其他股票投票更改强势股行业',
+      mapped[0].industry === '小家电' && mapped[0].bridged === undefined &&
       mapped[1].industry === '电子化学' && mapped[1].bridged === undefined,
       mapped.map((x) => x.industry).join(','));
     const nested = YB.app.nestedFromBlocks([
@@ -426,8 +469,8 @@ setTimeout(async () => {
       { name: '人形机器人', codes: ['1', '2', '3'] },
       { name: '新能源车概念', codes: ['A', 'B', 'C'] }
     ]);
-    ok('母题嵌套:成分 ≥70% 重叠 → 子概念让位',
-      nested['人形机器人'] === '机器人概念' && !nested['新能源车概念'],
+    ok('涨停样本重合不能证明概念母子关系',
+      Object.keys(nested).length === 0,
       JSON.stringify(nested));
   }
 
@@ -443,10 +486,10 @@ setTimeout(async () => {
       { 小家电: '机器人概念' },
       [{ code: 'A5', industry: '小家电' }]
     );
-    ok('行业 memo:池/昨日池/粘滞/强势股(套桥)/本地缓存 全链解析',
+    ok('行业 memo保留原行业，拒绝没有逐代码证据的旧粘滞与行业桥',
       memo.A1 === '机器人概念' && memo.A2 === '机器人概念' &&
-      memo.A3 === '机器人概念' && memo.A4 === '机器人概念' &&
-      memo.A5 === '机器人概念',
+      !memo.A3 && memo.A4 === '小家电' &&
+      memo.A5 === '小家电',
       JSON.stringify(memo));
     const memo2 = YB.app.industryMemoFrom(
       [{ code: 'B1', industry: '机器人概念' }], null, null,
@@ -472,7 +515,7 @@ setTimeout(async () => {
     ]);
     YB.src.limitUpPool = async () => POOL4;
     YB.src.thsBlocks = async () => ([
-      { name: '机器人概念', ztNum: 3, continuousNum: 1, high: '3天3板', days: 3,
+      { name: '机器人概念', asOf:YB.util.dateStr(), observedAt:Date.now(), ztNum: 3, continuousNum: 1, high: '3天3板', days: 3,
         codes: ['002242', '002771', '002475'] }
     ]);
     YB.util.store.set('hot.disk', { at: Date.now(), list: [
@@ -483,22 +526,22 @@ setTimeout(async () => {
     st.conceptSticky = null;
     await YB.app.loadMarket(true);
     const mlRobot = (st.market.mainline || []).filter((x) => x.name === '机器人概念')[0];
-    ok('口径桥端到端:强势股计入概念板块的指数共振特征',
-      !!mlRobot && mlRobot.features.resonance === true,
+    ok('同业强势股没有概念成员证据，不计题材共振',
+      !!mlRobot && mlRobot.features.resonance === false,
       mlRobot && JSON.stringify(mlRobot.features));
-    ok('口径桥端到端:双票行业桥已建立且强势股副本完成映射',
-      st.conceptBridge['小家电'] === '机器人概念' &&
-      (st.hotBridged || []).some((x) => x.code === '600999' && x.industry === '机器人概念'),
+    ok('同业强势股不再被无依据推入概念',
+      !st.conceptBridge['小家电'] &&
+      (st.hotBridged || []).some((x) => x.code === '600999' && x.industry === '小家电'),
       st.conceptBridge);
     ok('题材管线自测:覆盖率/预算miss 真实测量（3/4 命中，预算内赶上）',
       st.market.conceptStats && st.market.conceptStats.coverage > 0.7 &&
         st.market.conceptStats.coverage <= 1 &&
         st.market.conceptStats.budgetMiss === false,
       st.market.conceptStats);
-    ok('行业 memo 端到端:池内/桥接强势股都有归属，off-pool 候选不再落「其他」',
+    ok('候选归属解析保留逐代码概念与原行业的区别',
       st.industryMemo['002242'] === '机器人概念' &&
       st.industryMemo['002475'] === '机器人概念' &&
-      st.industryMemo['600999'] === '机器人概念',
+      st.industryMemo['600999'] === '小家电',
       JSON.stringify(st.industryMemo));
     YB.src.limitUpPool = origPool;
     YB.src.thsBlocks = origBlocks3;
@@ -841,9 +884,9 @@ setTimeout(async () => {
     tags: ['龙一'], flags: [], isLeader: false }], sectors: [], heightCap: 3 },
     market: st.market, pickTab: 'short' };
   const shortHtml = YB.ui.renderPicks(shortState);
-  ok('短线池头部有口径说明（数字=接力分，不是总龙）',
-    shortHtml.indexOf('接力分') >= 0 && shortHtml.indexOf('总龙是趋势身份') >= 0,
-    shortHtml.indexOf('接力分'));
+  ok('短线池头部标明按接力分排序（不再用整段口径说明）',
+    shortHtml.indexOf('按接力分') >= 0 && shortHtml.indexOf('本池 =') < 0,
+    shortHtml.indexOf('按接力分'));
 
   /* 标签残留：总龙换人后，旧总龙行上的「总龙」章必须摘掉 */
   if (!st.market) st.market = goodMarket;
@@ -893,6 +936,103 @@ setTimeout(async () => {
     YB.ui.renderSettings=renderSettings;st.tab=oldTab;st.stack=oldStack;
     ok('状态变化可追踪且保留有界记录',YB.app.stateTrace().length<=32&&YB.app.stateTrace().some(x=>x.key==='tab'));
   }
+  {
+    /* 15 秒复用窗口不能让自选的增删在界面上“看不见”。 */
+    const oldQuotes = YB.src.quotes;
+    YB.pf.watchRemoveMany(YB.pf.watchList().map(x => x.code));
+    await YB.app.loadWatch();
+    st.watchAt = Date.now();
+    YB.src.quotes = async (codes) => {
+      const o = {}; codes.forEach(c => { o[c] = { code: c, name: c, price: 11, prev: 10, pct: 10 }; }); return o;
+    };
+    YB.pf.watchAdd('600010', '新股A');
+    await YB.app.loadWatch();
+    ok('复用窗口内新增自选立即出现在列表', !!st.watch && st.watch.rows.some(x => x.code === '600010'),
+      st.watch && st.watch.rows.map(x => x.code).join(','));
+    YB.pf.watchRemove('600010');
+    await YB.app.loadWatch();
+    ok('复用窗口内移出自选立即消失', !!st.watch && !st.watch.rows.some(x => x.code === '600010'),
+      st.watch && st.watch.rows.map(x => x.code).join(','));
+    YB.src.quotes = oldQuotes;
+  }
+
+  {
+    /* 周末/节假日溢价回退（前日池 × 最近收盘）也必须保留真实连板数。 */
+    const oldState = YB.util.marketState, oldPool = YB.src.limitUpPool, oldQuotes = YB.src.quotes, oldMarket = st.market;
+    const pd = YB.util.prevTradingDay(1), pd2 = YB.util.prevTradingDay(2);
+    const clock = new Date(Date.now() + 8 * 3600e3), pp = n => String(n).padStart(2, '0');
+    const stamp = clock.getUTCFullYear() + '-' + pp(clock.getUTCMonth() + 1) + '-' + pp(clock.getUTCDate()) + ' ' +
+      pp(clock.getUTCHours()) + ':' + pp(clock.getUTCMinutes()) + ':' + pp(clock.getUTCSeconds());
+    const P = ['600011', '600012', '600013', '600014', '600015'];
+    const Q = ['600021', '600022', '600023', '600024', '600025'];
+    YB.util.marketState = () => 'open';
+    YB.src.limitUpPool = async (date) => {
+      if (date === pd) return P.map(c => ({ code: c, name: 'P' + c, price: 10, pct: 10, amount: 1e8, boards: 2, industry: '甲' }));
+      if (date === pd2) return Q.map(c => ({ code: c, name: 'Q' + c, price: 10, pct: 2, amount: 1e8, boards: 3, industry: '乙' }));
+      return ZT_POOL.map(x => Object.assign({}, x));
+    };
+    YB.src.quotes = async (codes) => {
+      const out = {};
+      (codes || []).forEach(c => {
+        out[c] = { code: c, name: c, price: 10, prev: 9.5, pct: P.indexOf(c) >= 0 ? 10 : 2, amount: 1e8,
+          high: 10, low: 9.4, open: 9.6, limitUp: 11, time: stamp };
+      });
+      return out;
+    };
+    st.loading = false; st.market = null; st.lastMarketLoad = 0;
+    await YB.app.loadMarket(true);
+    const pm = st.market && st.market.premium;
+    ok('周末溢价回退保留连板分档（3板以上不是空桶）',
+      !!(pm && pm.weekend && pm.promotion[2].total === 5 && pm.promotion[0].total === 0),
+      pm && JSON.stringify(pm.promotion));
+    YB.util.marketState = oldState; YB.src.limitUpPool = oldPool; YB.src.quotes = oldQuotes; st.market = oldMarket;
+  }
+
+  {
+    /* 集合竞价期间 isTrading 为真；不能在判断盘前之前就发池子/指数请求。 */
+    const oldState = YB.util.marketState, oldIdx = YB.src.indexQuotes, oldPool = YB.src.limitUpPool;
+    let calls = 0;
+    YB.util.marketState = () => 'auction';
+    YB.src.indexQuotes = async () => { calls++; return []; };
+    YB.src.limitUpPool = async () => { calls++; return []; };
+    st.loading = false; st.lastMarketLoad = 0;
+    await YB.app.loadMarket(true);
+    ok('盘前/集合竞价在发请求前返回，并记录刷新时刻',
+      calls === 0 && st.preopen === true && st.lastMarketLoad > 0, 'calls=' + calls);
+    YB.util.marketState = oldState; YB.src.indexQuotes = oldIdx; YB.src.limitUpPool = oldPool;
+  }
+
+  {
+    /* 恢复备份会在加载中发强制刷新；旧实现直接 return，数据一直不更新。 */
+    const oldState = YB.util.marketState, oldIdx = YB.src.indexQuotes;
+    YB.util.marketState = () => 'open';
+    let calls = 0, release = null;
+    const gate = new Promise(r => { release = r; });
+    YB.src.indexQuotes = async () => {
+      calls++;
+      if (calls === 1) await gate;
+      return [{ code: '000001', name: '上证指数', price: 3000, pct: 0, amount: 1e8, vol: 1e6 }];
+    };
+    st.loading = false; st.market = st.market || {}; st.lastMarketLoad = 0;
+    const first = YB.app.loadMarket(false);
+    await new Promise(r => setTimeout(r, 10));
+    const second = YB.app.loadMarket(true);   // 本轮在飞 → 应排队
+    release();
+    await first; await second;
+    await new Promise(r => setTimeout(r, 80));
+    ok('加载中收到的强制刷新在本轮结束后补跑，不被吞掉', calls >= 2, 'indexQuotes=' + calls);
+    YB.util.marketState = oldState; YB.src.indexQuotes = oldIdx;
+  }
+
+  {
+    const save=YB.backup.saveFile,quotes=YB.src.quotes;let output=null,newRequests=0;
+    YB.backup.saveFile=async(bytes,name,mime)=>{output={bytes,name,mime};return{saved:true};};
+    YB.src.quotes=async()=>{newRequests++;return{};};
+    const positions=JSON.stringify(YB.pf.list());await YB.app.exportAnalysis();
+    ok('真实导出编排生成ZIP并调用统一保存接口',output&&output.mime==='application/zip'&&output.bytes[0]===0x50&&output.name.endsWith('.zip'));
+    ok('导出不联网补行情也不修改持仓',newRequests===0&&JSON.stringify(YB.pf.list())===positions);
+    YB.backup.saveFile=save;YB.src.quotes=quotes;
+  }
   console.log('\n通过 ' + pass + ' / 失败 ' + fail);
   process.exit(fail ? 1 : 0);
 }, 300);
@@ -904,10 +1044,10 @@ setTimeout(async () => {
   ok('相位锁与情绪一起写入快照', snap && snap.market.phaseLock && snap.market.emotion.phaseLock &&
     snap.market.phaseLock.key === snap.market.emotion.phaseLock.key);
   ok('加载完成后写入了本地快照', !!(snap && snap.market), snap && snap.v);
-  ok('快照带版本号，结构变更时能作废旧数据', snap && snap.v === 3, snap && snap.v);
+  ok('快照带版本号，结构变更时能作废旧数据', snap && snap.v === 4, snap && snap.v);
   ok('快照精简了梯队（只保留渲染字段）',
     snap && snap.market.ladder && snap.market.ladder[0] &&
-    Object.keys(snap.market.ladder[0].list[0]).length <= 8,
+    Object.keys(snap.market.ladder[0].list[0]).length <= 9,
     snap && snap.market.ladder && snap.market.ladder[0] &&
     Object.keys(snap.market.ladder[0].list[0]).join(','));
 

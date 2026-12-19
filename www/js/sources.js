@@ -166,6 +166,16 @@
    */
   function mapEMQuotes(diff) {
     const out = {};
+    /* f124 是行情时间（秒级或毫秒级时间戳，按东八区展示）。缺了它，
+       quoteStatus 会把整批东财报价判成「日期未确认」，溢价与开仓门槛全部失效。 */
+    const quoteTime = function (ts) {
+      const n = +ts;
+      if (!isFinite(n) || n <= 0) return '';
+      const sec = n > 1e12 ? Math.floor(n / 1000) : n;
+      const d = new Date((sec + 8 * 3600) * 1000), p = function (v) { return String(v).padStart(2, '0'); };
+      return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) + ' ' +
+        p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds());
+    };
     (diff || []).forEach(function (d) {
       const code = String(d && d.f12 || '');
       const price = +d.f2;
@@ -184,6 +194,7 @@
         amplitude: +d.f7 || 0,
         pe: +d.f9 || 0, pb: +d.f23 || 0,
         floatCap: +d.f21 || 0, totalCap: +d.f20 || 0,
+        time: quoteTime(d.f124),
         src: 'eastmoney'
       },'东财行情');
       if(q)out[code]=q;
@@ -198,7 +209,7 @@
       /* 2026-11-28:改用 emSecid——内联正则把 5 开头基金/920 北交拼错市场 */
       const secids = g.map((c) => emSecid(c)).join(',');
       const url = 'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&secids=' +
-        secids + '&fields=f2,f3,f4,f5,f6,f7,f8,f9,f12,f14,f15,f16,f17,f18,f20,f21,f23&_=' + Date.now();
+        secids + '&fields=f2,f3,f4,f5,f6,f7,f8,f9,f12,f14,f15,f16,f17,f18,f20,f21,f23,f124&_=' + Date.now();
       /* 行情单独一个健康键：池子被熔断时，行情仍要能取到 */
       const raw = await N.emGate(() => N.retry(() => N.jsonp(url,
         { cbParam: 'cb', source: 'em-quote', timeout: 6000 }), 1));
@@ -234,22 +245,19 @@
   async function quotes(codes) {
     const list = (codes || []).map(plainCode).filter(Boolean);
     if (!list.length) return {};
-    const pref = U.store.get('sourcePref', 'auto');
     let out = {};
-    if (pref !== 'sina') {
-      try { out = await quotesTencent(list); } catch (e) { out = {}; }
-    }
+    try { out = await quotesTencent(list); } catch (e) { out = {}; }
     /* 腾讯失败（或返回 0 价）→ 东财 push2；东财再失败才试新浪。
        新浪在纯前端下基本拿不到（要 Referer），只作最后一道。 */
     const ok = (q) => q && q.price > 0;
     let missing = list.filter((c) => !ok(out[c]));
-    if (missing.length && pref !== 'tencent') {
+    if (missing.length) {
       try {
         Object.assign(out, await quotesEM(missing));
       } catch (e) { /* 继续 */ }
       missing = list.filter((c) => !ok(out[c]));
     }
-    if (missing.length && pref !== 'tencent') {
+    if (missing.length) {
       try {
         Object.assign(out, await quotesSina(missing));
       } catch (e) {}
@@ -578,7 +586,7 @@
     /* 指数必须挡掉:plainCode 会把 sh000001 剥成 000001,一旦平安银行
        (或任何同号股票)进了 bundle,指数序列就会接上一段股票日线
        (2026-11-28 审计发现的潜在串包)。bundle 只服务个股。 */
-    if (/^(sh000001|sz399001|sz399006)$/i.test(String(c))) return null;
+    if (/^(sh000|sz399)/i.test(String(c))) return null;
     /* 传入可能带市场前缀（sh600001），bundle 键是 6 位纯代码 */
     const code = plainCode(c);
     const B = window.KLINES_BUNDLE;
@@ -630,6 +638,28 @@
   /** 日K 快捷方式（波段扫描在用；minBars 见 kline） */
   function dayKline(code, count, minBars) {
     return kline(code, 'day', count, minBars);
+  }
+
+  // 独立轻量路径：不拼接本地股票快照，严格保留腾讯qfq字段来源。
+  function alertSeries(code) {
+    const c=txCode(code);
+    return N.cached('alert-series-v1.'+c, 60000, async function () {
+      let error;
+      for (const host of KLINE_QQ_HOSTS.slice(0,2)) {
+        try {
+          const varName='_yba'+Math.random().toString(36).slice(2,9);
+          const raw=await N.pick(host+'?_var='+varName+'&param='+c+',day,,,40,qfq&_='+Date.now(),varName,{source:'tencent',timeout:2500});
+          const node=raw && raw.data && raw.data[c], rows=node && node.qfqday;
+          // 指数没有复权项时允许day，个股不允许把裸价格假称qfq。
+          const index=/^(sh000|sz399)/.test(c);
+          if (!Array.isArray(rows) && !(index && Array.isArray(node && node.day))) throw Error('缺已确认复权字段');
+          const bars=extractKline(raw,c,'day');
+          if (bars.length<4) throw Error('日线不足');
+          return { bars, code:c, source:'tencent', adjustment:index?'index':'qfq', observedAt:Date.now() };
+        } catch(e) { error=e; }
+      }
+      throw error || Error('异动数据获取失败');
+    });
   }
 
   function extractKline(raw, c, unit) {
@@ -819,9 +849,9 @@
 
   /**
    * 同花顺概念板块（题材口径）。
-   * block_top 给 20 个板块，每个带完整成分（limit_up_num 与实际 stock_list 长度一致），
+   * block_top 给热门板块及其当日涨停样本，不是概念完整成分库，
    * 成分只有涨停股 —— 正好用来给涨停池打题材标签，把东财的「行业」换成「题材」。
-   * days = 该题材连续上榜天数，可直接读成「连续 N 天最强」。
+   * days = 源提供的连续上榜天数，不代表连续最强或业务分类。
    */
   function thsBlocks(date) {
     const d = thsDate(date);
@@ -836,7 +866,7 @@
         .then(function (arr) {
           const list = (Array.isArray(arr) ? arr : []).map(function (b) {
             return {
-              name: b.name,
+              name: b.name, source: 'ths-block-top', scope: 'limit-up-sample',
               change: typeof b.change === 'number' && isFinite(b.change) ? b.change : null,
               asOf: (d || U.todayStr()).replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3'),
               observedAt: Date.now(),
@@ -928,7 +958,11 @@
       });
     }
     return Object.keys(out).map(function (k) { return out[k]; })
-      .sort(function (a, b) { return b.lastDate < a.lastDate ? -1 : 1; });
+      .sort(function (a, b) {
+        if (a.lastDate !== b.lastDate) return a.lastDate < b.lastDate ? 1 : -1;
+        if (a.boards !== b.boards) return b.boards - a.boards;
+        return a.code < b.code ? -1 : a.code > b.code ? 1 : 0;
+      });
   }
 
   /**
@@ -1186,6 +1220,20 @@
     }
 
     return pool.map((x) => {
+      /* 历史池键可能由同花顺兜底写入（code/name/boards/amount），
+         不能再按东财字段 (c/p) 映射，否则读回来是空代码、0 价格的垃圾行。 */
+      if (x && !x.c && x.code) {
+        return {
+          code: plainCode(x.code), name: x.name || plainCode(x.code),
+          price: U.num(x.price), pct: U.num(x.pct), amount: U.num(x.amount),
+          floatCap: U.num(x.floatCap), turnover: U.num(x.turnover),
+          boards: U.num(x.boards) || 1,
+          firstSeal: U.num(x.firstSeal), lastSeal: U.num(x.lastSeal),
+          sealAmount: U.num(x.sealAmount), breakTimes: U.num(x.breakTimes),
+          industry: x.industry || '其他', stat: x.stat || null, market: U.num(x.market),
+          poolExpected: pool.length, poolComplete: x.poolComplete !== false
+        };
+      }
       if (!x.c || !(U.num(x.p) > 0)) {
         schemaFail('东财涨停池', '条目缺代码或价格');
       }
@@ -1234,6 +1282,9 @@
     } catch (e) {
       return thsBrokenPool(date);   // 同花顺也不通时返回 []，交给上层空态
     }
+    /* 东财限流时可能返回 rc:0 但 data.pool 缺失（不是抛错）——空结果同样要兜底，
+       否则 app 把「炸板 0 家」当成事实，封板率被算成满分、退潮票也不触发。 */
+    if (!pool.length) return thsBrokenPool(date);
     return pool.map((x) => ({
       code: plainCode(x.c),
       name: x.n,
@@ -1362,7 +1413,7 @@
     txCode, emSecid, plainCode,
     parseTencent, parseSina,
     quotes, quotesTencent, quotesSina,
-    indexQuotes, kline, dayKline, klineTHS, quotesEM, mapEMQuotes, ENDPOINTS, assertEndpoint,
+    indexQuotes, kline, dayKline, alertSeries, klineTHS, quotesEM, mapEMQuotes, ENDPOINTS, assertEndpoint,
     quoteSrc: function () { return lastQuoteSrc; },
     bundleBars: bundleBars, bundleCodes: bundleCodes, mergeBundleHead: mergeBundleHead,
     schemaStat,

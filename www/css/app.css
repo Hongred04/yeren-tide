@@ -727,12 +727,6 @@ main#view {
 }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
-.src-badge {
-  display: inline-flex; align-items: center; gap: 4px;
-  font-size: 10px; color: var(--text-3);
-  padding: 2px 6px; border-radius: 5px;
-  border: 1px solid var(--border);
-}
 .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--down); flex: none; }
 .dot.bad { background: var(--danger); }
 .dot.warnc { background: var(--warn); }
@@ -2071,3 +2065,7 @@ button.close-more {
   cursor: pointer;
 }
 .more-btn:active { background: var(--surface-92t); }
+
+.membership-tags { display:flex; flex-wrap:wrap; gap:6px; margin:10px 0 4px; }
+.membership-tags .tag { cursor:pointer; font:inherit; font-size:11px; }
+.membership-source { text-align:left; padding:3px 0 8px; }

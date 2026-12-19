@@ -692,13 +692,12 @@ group('2c-4b. 母题让位（嵌套概念不再双主线）');
   ok('独立概念（未在 nested 表里）不受影响',
     ml.map['新能源车概念'].isMainline === true,
     ml.map['新能源车概念'] && ml.map['新能源车概念'].isMainline);
-  ok('子概念 isMainline 置否并标记 nestedIn',
-    ml.map['人形机器人'].isMainline === false &&
-    ml.map['人形机器人'].nestedIn === '机器人概念',
+  ok('推断嵌套不得压低另一板块的独立统计',
+    ml.map['人形机器人'].isMainline === true &&
+    !ml.map['人形机器人'].nestedIn,
     ml.map['人形机器人']);
-  ok('排序：子概念垫底，不与独立支线抢名次',
-    ml.list[ml.list.length - 1].name === '人形机器人' &&
-    ml.list[0].name !== '人形机器人',
+  ok('取消无证据的母题让位后按事实排序',
+    ml.list[0].name === '机器人概念' && ml.list.every(x=>!x.nestedIn),
     ml.list.map((x) => x.name).join(','));
   /* 不传 nested 时行为与旧版完全一致（向后兼容） */
   const ml0 = E.rankMainlines(pool, {});
@@ -773,15 +772,15 @@ group('2c-7. 尾盘强度与卡异动');
   ok('尾盘拉高且站上均价判「走强」', strong.kind === '走强', strong.kind);
 
   /* 贴异动线 + 尾盘回落 → 主动压盘，不能记成烂板 */
-  const pressed = E.tailStats(mkMin(10.4, 10.4, 10.45), { dev3: 0.192, line3: 0.20 });
-  ok('贴 20% 线且尾盘回落判「主动压盘」', pressed.kind === '压盘', pressed.kind);
+  const pressed = E.tailStats(mkMin(10.4, 10.4, 10.45), {state:'estimate', dev3: 0.192, line3: 0.20 });
+  ok('近参考线回落仅描述现象，不解释为主动压盘', pressed.kind === '近线回落' && !/主动/.test(pressed.text), pressed.kind);
 
   /* 异动空间 */
   const bars = [];
-  for (let i = 0; i < 40; i++) bars.push({ close: 10 });
+  for (let i = 0; i < 40; i++) bars.push({ date:new Date(Date.UTC(2026,9,i+1)).toISOString().slice(0,10), close: 10 });
   bars[36].close = 9.5;
   bars[39].close = 11.3;        // 3 日 +18.9%
-  const room = E.alertRoom(bars, '600000');
+  const room = E.alertRoom(bars, '600000',{adjustment:'qfq',benchmarkCode:'sh000002',benchmarkBars:bars.map(b=>({date:b.date,close:100}))});
   ok('异动空间按 3 日累计算', Math.abs(room.dev3 - 0.189) < 0.001, room.dev3);
   ok('贴线时标记 near3', room.near3 === true && room.room3 > 0, room.room3);
   ok('创业板线是 30%', E.alertRoom(bars, '300001').line3 === 0.30);
@@ -840,6 +839,15 @@ group('2c-10. 日线聚合周线/月线');
   ok('同一自然月合成一根月线', m.length === 1 && m[0].high === 35 && m[0].vol === 570, m);
   ok('非聚合周期原样返回', E.aggregateBars(days, 'day').length === 4);
   ok('空输入不炸', E.aggregateBars([], 'week').length === 0);
+
+  /* 波段分析的周线走 aggregate（不是 aggregateBars）：跨年同一自然周
+     不能被拆成 12/29 与 1/2 两根，否则周线趋势在新年前后失真。 */
+  const cross = E.aggregate([
+    { date: '2025-12-29', open: 10, high: 11, low: 9.8, close: 10.8, vol: 100 },
+    { date: '2025-12-30', open: 10.8, high: 11.2, low: 10.5, close: 11, vol: 120 },
+    { date: '2026-01-02', open: 11, high: 11.5, low: 10.9, close: 11.4, vol: 90 }
+  ], 'week');
+  ok('跨年同一自然周聚合为一根周线', cross.length === 1 && cross[0].days === 3, cross.length);
 }
 
 group('2c-11. 收益相关性（伴生的共振判据）');
@@ -1388,6 +1396,24 @@ group('2b4. 低吸信号（突破回踩 / 二波低吸，阈值来自回测）')
     .filter((s) => s.type === '突破回踩')[0];
   ok('放量回踩不判突破回踩', !p2h, p2h && p2h.desc);
 
+  /* 8 日窗口里同时有一次 7 天前的旧突破和一次 3 天前的新突破。
+     旧实现从最老一根往新扫，先撞到 7 天前那次，然后被 dist>6 丢掉，
+     3 天前的有效形态永远识别不到。 */
+  const dual = [];
+  for (let i = 0; i < 37; i++) dual.push({ date: 'd' + i, open: 10, close: 10, high: 10.02, low: 9.98, vol: 1e6 });
+  dual.push({ date: 'old', open: 10.4, close: 11.0, high: 11.05, low: 10.3, vol: 4e6 });
+  dual.push({ date: 'x38', open: 10.7, close: 10.3, high: 10.8, low: 10.2, vol: 2e6 });
+  dual.push({ date: 'x39', open: 10.3, close: 10.1, high: 10.4, low: 10.0, vol: 1.5e6 });
+  dual.push({ date: 'x40', open: 10.1, close: 10.0, high: 10.2, low: 9.9, vol: 1.2e6 });
+  dual.push({ date: 'new', open: 10.2, close: 11.03, high: 11.05, low: 10.1, vol: 4e6 });
+  dual.push({ date: 'y42', open: 11.0, close: 11.0, high: 11.02, low: 10.95, vol: 4e5 });
+  dual.push({ date: 'y43', open: 11.0, close: 11.02, high: 11.04, low: 10.98, vol: 4e5 });
+  dual.push({ date: 'y44', open: 11.02, close: 11.01, high: 11.03, low: 10.97, vol: 4e5 });
+  const p2dual = E.detectSignals(dual, { code: '600001' })
+    .filter((s) => s.type === '突破回踩')[0];
+  ok('窗口内有多根突破时取最近一次，而不是被 7 天前的旧突破挡住',
+    !!p2dual, E.detectSignals(dual, { code: '600001' }).map((s) => s.type).join(','));
+
   /* P5 二波低吸：20 根横盘 → 25 根拉升 +64% → 8 根回踩触 20 日线 → 3 连阳 */
   const w = [];
   let q = 10;
@@ -1842,7 +1868,7 @@ group('5. 核心风险、成交与分布确认');
     nowMs: Date.parse('2026-12-01T12:20:00+08:00') })).fresh);
   ok('隔日旧收盘不能作为今日实时行情', !E.quoteStatus(q({ time: '2026-11-30 15:00:00' }), ctx).fresh);
   ok('两条主线不同题材不判同线', !E.sameTheme({ industry: '机器人', mainSector: true }, { industry: '算力', mainSector: true }));
-  ok('母子题材用显式嵌套关系识别', E.sameTheme({ industry: '人形机器人' }, { industry: '机器人' }, { 人形机器人: '机器人' }));
+  ok('旧嵌套推断不再作为同题材证据', !E.sameTheme({ industry: '人形机器人' }, { industry: '机器人' }, { 人形机器人: '机器人' }));
   ok('未知行业之间不能互相充当同线证据', !E.sameTheme({ industry: '其他' }, { industry: '其他' }));
   const anchors = [{ code: '600001', name: '旧核心', industry: '机器人' }, { code: '600002', name: '伴生', industry: '设备' }];
   const qs = { '600001': q({ price: 9, pct: -10, low: 9, high: 9.5, open: 9 }),
@@ -1891,6 +1917,11 @@ group('5. 核心风险、成交与分布确认');
   ok('主线身份保留同时标记整体走弱', ml.isMainline && ml.breadth.pause && ml.breadth.scope === 'concept-index');
   ok('热点成员不能冒充全板块广度', E.rankMainlines(blockPool, { extras: [{ industry: '算力', pct: 10 }] }).map['算力'].breadth.state === 'unknown');
   ok('旧概念涨幅不用于当前确认', E.rankMainlines(blockPool, { blocks: [{ name: '算力', change: 2, asOf: '2026-01-01', observedAt: Date.now() }] }).map['算力'].breadth.state === 'unknown');
+  const indMap = E.rankMainlines([{ code: '600002', hybk: '有色', industry: '有色', boards: 2, amount: 2e8, floatCap: 100e8 }],
+    { blocks: bctx.blocks }).map;
+  ok('行业口径分组不伪造题材整体涨幅（不能因此永久阻断买入）',
+    indMap['行业 · 有色'] && indMap['行业 · 有色'].breadth === null,
+    indMap['行业 · 有色'] && indMap['行业 · 有色'].breadth);
   const gateCtx = Object.assign({}, ctx, { execution: ex });
   const item = { code: '600003', industry: '算力', score: 80, relay: 'ok', tags: [] };
   const em = { phaseKey: 'main', maxPosition: 50, firstPosition: 20 };
@@ -1940,6 +1971,83 @@ group('6. 标签语义与共享形态');
     emotion:{phaseKey:'main',maxPosition:50,firstPosition:20},execution:{state:'confirmed',text:'已确认'}});
   ok('真实分析同时含高星观察与低星风险',evaluated.signals.some(s=>s.type==='分歧转一致')&&evaluated.signals.some(s=>s.type==='断板首日'));
   ok('真实分析保留低星风险理由与零新增',evaluated.reasons.some(r=>/风险信号.*断板首日/.test(r))&&evaluated.plan.suggested===0);
+}
+
+group('多板块与异动参考的证据边界');
+{
+  const member=name=>({name,source:'ths-block-top',scope:'limit-up-sample',asOf:'2026-12-03',observedAt:Date.now(),days:3});
+  const a={code:'600111',industry:'A概念',hybk:'有色',concepts:[member('A概念'),member('B概念'),member('A概念')],boards:2,amount:20e8,floatCap:200e8,sealAmount:2e8,turnover:8,pct:10,firstSeal:94500,name:'甲'};
+  const b={...a,code:'600222',industry:'B概念',hybk:'设备',concepts:[member('B概念')]};
+  const groups=E.buildSectors([a,a,b]);
+  ok('各板块内按代码去重，第二概念与原行业均可查',groups['A概念'].length===1&&groups['B概念'].length===2&&groups['行业 · 有色'].length===1);
+  const ml=E.rankMainlines([a,a,b],{});
+  ok('主线家数不因源重复而翻倍',ml.map['A概念'].count===1&&ml.map['B概念'].count===2);
+  ok('板块详情能找到第二概念成员，补充列表不重复',E.sectorDetail('B概念',[a,b],[a,b]).count===2);
+  ok('主展示不同仍能识别共享第二题材风险',E.sameTheme(a,b));
+  ok('不同来源命名空间相同文字不视为已验证同题材',!E.sameTheme(a,{industry:'A概念'}));
+  ok('源没有代码成员证据时不接受随意概念数组',E.conceptsOf({concepts:[{name:'随意概念'}]}).length===0);
+  const base=E.shortPool([a,b],{heightCap:5}), enlarged=E.shortPool([a,{...b,concepts:[member('B概念'),member('C概念')]}],{heightCap:5});
+  ok('增加第二题材不会按最有利板块自动抬高主评分',base.list.find(x=>x.code===a.code).score===enlarged.list.find(x=>x.code===a.code).score);
+  const days=Array.from({length:35},(_,i)=>new Date(Date.UTC(2026,9,i+1)).toISOString().slice(0,10));
+  const stock=days.map(date=>({date,close:10})), idx=days.map(date=>({date,close:100}));
+  const end=days.length-1; stock[end].close=12.2; idx[end].close=103;
+  const ctx={adjustment:'qfq',benchmarkCode:'sh000002',benchmarkBars:idx,asOf:days[end]};
+  const r=E.alertRoom(stock,'600111',ctx);
+  ok('股票涨22%指数涨3%时偏离为19%而非22%',Math.abs(r.gain3-.22)<1e-9&&Math.abs(r.dev3-.19)<1e-9&&!r.upperCrossed&&r.near3);
+  const noIndex=E.alertRoom(stock,'600111',{adjustment:'qfq'});
+  ok('基准缺失只保留价格涨幅，不断言异动或严重状态',noIndex.state==='unknown'&&noIndex.dev3===null&&noIndex.gain3>.21&&noIndex.severe===null);
+  ok('错用上证综指不能冒充上证A股基准',E.alertRoom(stock,'600111',{...ctx,benchmarkCode:'sh000001'}).state==='unknown');
+  ok('创业板与科创板基准分别配置',E.alertRule('300001').benchmarkCode==='sz399102'&&E.alertRule('688001').benchmarkCode==='sh000688');
+  ok('深市主板使用深证A股而非深成指',E.alertRule('000001').benchmarkCode==='sz399107');
+  const missing=idx.filter((_,i)=>i!==end-1);
+  ok('窗口基准日期缺失不使用错位指数',E.alertRoom(stock,'600111',{...ctx,benchmarkBars:missing}).state==='unknown');
+  ok('停牌缺少一个市场交易日不跨日凑三根',E.alertRoom(stock.filter((_,i)=>i!==end-1),'600111',ctx).state==='unknown');
+  ok('股票与基准截止日不同不生成偏离',E.alertRoom(stock,'600111',{...ctx,benchmarkBars:idx.slice(0,-1)}).state==='unknown');
+  ok('复权来源不明不计算监管参考',E.alertRoom(stock,'600111',{...ctx,adjustment:'unadjusted'}).state==='unknown');
+  ok('旧日线不能冒充当前交易日参考',E.alertRoom(stock,'600111',{...ctx,asOf:'2026-12-03'}).state==='unknown');
+  ok('ST退市和无涨跌幅限制状态不强套普通阈值',E.alertRoom(stock,'600111',{...ctx,name:'ST样本'}).state==='unknown'&&E.alertRoom(stock,'600111',{...ctx,noPriceLimit:true}).state==='unknown');
+  ok('北交所未覆盖规则时明确未知',E.alertRoom(stock,'920001',ctx).state==='unknown'&&E.alertRule('920001')===null);
+  const duplicate=stock.slice();duplicate[end]={...duplicate[end-1]};
+  ok('股票日期重复拒绝计算',E.alertRoom(duplicate,'600111',ctx).state==='unknown');
+  const flat=idx.map(b=>({...b,close:100}));
+  stock[end].close=12;
+  const edge=E.alertRoom(stock,'600111',{...ctx,benchmarkBars:flat});
+  ok('20%边界包含浮点误差容忍且不宣称正式认定',edge.upperCrossed&&edge.state==='estimate'&&edge.caveat.includes('公告'));
+  stock[end].close=20;
+  const severe=E.alertRoom(stock,'600111',{...ctx,benchmarkBars:flat});
+  ok('10日100%偏离只提示参考值，不宣称停牌',severe.severe&&Math.abs(severe.dev10-1)<1e-9&&!JSON.stringify(severe).includes('触发停牌'));
+  stock[end].close=30;
+  ok('30日200%涨幅偏离能够覆盖',Math.abs(E.alertRoom(stock,'600111',{...ctx,benchmarkBars:flat}).dev30-2)<1e-9);
+  stock[end].close=5;
+  ok('下跌偏离同样提示，不只检查上涨',E.alertRoom(stock,'600111',{...ctx,benchmarkBars:flat}).lowerCrossed);
+  const partial=E.alertRoom(stock.slice(-5),'600111',{...ctx,benchmarkBars:flat.slice(-5)});
+  ok('长期窗口缺失不返回严重异动正常结论',partial.state==='estimate'&&partial.dev10===null&&partial.severe===null);
+  const mins=Array.from({length:30},(_,i)=>({t:570+i,price:10,avg:10}));
+  ok('早盘最后30点不能当作尾盘',E.tailStats(mins,r)===null);
+  mins.forEach((m,i)=>{m.t=870+i;m.price=10-i*.01;});
+  ok('只有原始涨幅没有偏离证据不能叫近线回落',E.tailStats(mins,{dev3:.195,line3:.20}).kind!=='近线回落');
+}
+
+{
+  const member=name=>({name,source:'ths-block-top',scope:'limit-up-sample',asOf:'2026-12-03',observedAt:Date.now()});
+  const item={code:'600111',industry:'A',hybk:'行业甲',concepts:[member('A'),member('共用')],score:90,relay:'ok',tags:[]};
+  const anchor={code:'600222',industry:'B',hybk:'行业乙',concepts:[member('B'),member('共用')]};
+  const verdict=E.entryDecision(item,{phaseKey:'main',maxPosition:50,firstPosition:20},
+    {anchorRisk:{affected:[anchor],text:'第二题材核心受损'},execution:{state:'confirmed'}});
+  ok('共享第二题材的核心受损实际阻断新增，不仅展示关联',verdict.verdict==='watch'&&verdict.text==='核心受损');
+  const old=[0,1,2,3].map(i=>({date:'2026-06-'+String(20+i),close:10+i}));
+  const r=E.alertRoom(old,'600111',{adjustment:'qfq',benchmarkCode:'sh000002',benchmarkBars:old});
+  ok('规则生效前历史不能套现行阈值结论',r.state==='unknown'&&r.reason.includes('规则版本'));
+}
+
+{
+  const m={name:'设备',source:'ths-block-top',scope:'limit-up-sample',asOf:'2026-12-03',observedAt:Date.now()};
+  const x={code:'600111',industry:'设备',hybk:'设备',concepts:[m],boards:2};
+  const groups=E.buildSectors([x]);
+  ok('同名行业与概念使用不同分组，原行业不冒充概念成员',groups['设备'].length===1&&groups['行业 · 设备'].length===1&&E.primarySector(x)==='设备');
+  const dates=['2026-11-30','2026-12-01','2026-12-02','2026-12-03'],bars=dates.map(date=>({date,close:10}));
+  const r=E.alertRoom(bars,'600111',{adjustment:'qfq',benchmarkCode:'sh000002',benchmarkBars:bars,quoteTime:'2026-12-03 10:30:00'});
+  ok('盘中与收盘参考状态明确区分',r.state==='estimate'&&r.provisional&&r.quoteTime.includes('10:30'));
 }
 
 console.log('\n────────────────────────');

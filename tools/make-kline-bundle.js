@@ -69,7 +69,8 @@ chunks.forEach((ch, idx) => {
   const body =
     'window.KLINES_BUNDLE = window.KLINES_BUNDLE || {};\n' +
     'Object.assign(window.KLINES_BUNDLE, ' + JSON.stringify(part) + ');\n' +
-    (idx === 0 ? 'window.KLINES_BUNDLE_AT = "' + buildAt + '";\n' : '');
+    (idx === 0 ? 'window.KLINES_BUNDLE_AT = "' + buildAt + '";\n' : '') +
+    (idx === 0 ? 'window.KLINES_BUNDLE_COUNT = ' + chunks.length + ';\n' : '');
   const f = path.join(__dirname, '..', 'www', 'js', 'klines-bundle-' + (idx + 1) + '.js');
   fs.writeFileSync(f, '/* 快照分片 ' + (idx + 1) + '/' + chunks.length + '（勿手改，见 make-kline-bundle.js） */\n' + body);
   per.push(path.basename(f) + ' ' + Math.round(fs.statSync(f).size / 1048576 * 10) / 10 + 'MB');
